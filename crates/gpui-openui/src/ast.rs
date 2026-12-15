@@ -1,0 +1,172 @@
+use indexmap::IndexMap;
+use serde::{Deserialize, Serialize};
+
+/// Complete parsed OpenUI Lang 1.0 program (possibly partial during streaming).
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Program {
+    /// Ordered statement map; duplicate definitions follow "last definition wins".
+    pub statements: IndexMap<String, Statement>,
+    /// Preserved declaration order of statement names (most recent position).
+    pub order: Vec<String>,
+    /// Declared `$variable` statements (`$name = expr`).
+    pub state_declarations: IndexMap<String, Expr>,
+    /// `Query(...)` statements indexed by statement name.
+    pub queries: IndexMap<String, QueryDecl>,
+    /// `Mutation(...)` statements indexed by statement name.
+    pub mutations: IndexMap<String, MutationDecl>,
+    /// Extracted host context payload from `]]>openui:context`, if present.
+    pub host_context: Option<serde_json::Value>,
+    /// Whether `]]>openui:end` was observed in the stored message.
+    pub has_end_marker: bool,
+}
+
+/// A single top-level assignment statement (`id = Expr` or `$var = Expr`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Statement {
+    pub id: String,
+    pub kind: StatementKind,
+    pub expr: Expr,
+    pub line: usize,
+    pub incomplete: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum StatementKind {
+    Component,
+    State,
+    Query,
+    Mutation,
+    Value,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct QueryDecl {
+    pub statement_id: String,
+    pub tool_name: Expr,
+    pub args: Expr,
+    pub defaults: Option<Expr>,
+    pub refresh_secs: Option<Expr>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct MutationDecl {
+    pub statement_id: String,
+    pub tool_name: Expr,
+    pub args: Expr,
+}
+
+/// OpenUI Lang 1.0 expression AST.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Expr {
+    Null,
+    Bool(bool),
+    Number(f64),
+    String(String),
+    Array(Vec<Expr>),
+    Object(Vec<(String, Expr)>),
+    /// Reference to another statement or loop variable (`header`, `t`).
+    Ref(String),
+    /// Reference to a reactive state variable (`$days`).
+    StateRef(String),
+    /// Component call (`Card([a, b])`, `Action([...])`).
+    ComponentCall {
+        name: String,
+        args: Vec<Expr>,
+    },
+    /// `@Name(args...)` built-in/custom function or action call.
+    AtCall {
+        name: String,
+        args: Vec<Expr>,
+    },
+    /// Member access (`data.rows.title`, `items.0`).
+    Member {
+        object: Box<Expr>,
+        field: String,
+    },
+    /// Unary operator (`!x`, `-5`).
+    Unary {
+        op: UnaryOp,
+        operand: Box<Expr>,
+    },
+    /// Binary operator (`a + b`, `x == y`, `a && b`).
+    Binary {
+        op: BinaryOp,
+        left: Box<Expr>,
+        right: Box<Expr>,
+    },
+    /// Ternary conditional (`cond ? then_expr : else_expr`).
+    Ternary {
+        condition: Box<Expr>,
+        then_branch: Box<Expr>,
+        else_branch: Box<Expr>,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnaryOp {
+    Not,
+    Neg,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BinaryOp {
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Mod,
+    Eq,
+    Neq,
+    Lt,
+    Lte,
+    Gt,
+    Gte,
+    And,
+    Or,
+}
+
+/// OpenUI Lang 1.0 diagnostic error codes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ErrorCode {
+    SyntaxError,
+    NoRoot,
+    RootNotComponent,
+    UnknownComponent,
+    UnknownFunction,
+    UnknownAction,
+    UnresolvedRef,
+    CycleDetected,
+    TypeMismatch,
+    MissingRequired,
+    NullRequired,
+    ExcessArgs,
+    RuntimeError,
+}
+
+/// Diagnostic emitted by parser or evaluator without halting rendering.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ParseError {
+    pub code: ErrorCode,
+    pub message: String,
+    pub statement_id: Option<String>,
+    pub line: Option<usize>,
+}
+
+/// Metadata computed for each parse pass.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct ParseMeta {
+    pub errors: Vec<ParseError>,
+    pub unresolved: Vec<String>,
+    pub orphaned: Vec<String>,
+    pub incomplete: bool,
+    pub statement_count: usize,
+    pub parse_time_us: u64,
+}
+
+/// Output of parsing a complete or partial OpenUI Lang 1.0 document.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct ParseResult {
+    pub program: Program,
+    pub meta: ParseMeta,
+}

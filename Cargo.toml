@@ -1,0 +1,13 @@
+[workspace]
+resolver = "2"
+members = ["crates/gpui-openui"]
+default-members = ["crates/gpui-openui"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+repository = "https://github.com/Ashish-Soni08/gpui-openui"
+authors = ["Ashish Soni"]
+keywords = ["gpui", "openui", "generative-ui", "streaming", "gui"]
+categories = ["gui", "parsing", "rendering"]

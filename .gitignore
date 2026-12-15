@@ -1,0 +1,7 @@
+/target
+Cargo.lock
+*.png
+*.mp4
+*.bundle
+*.zip
+.DS_Store
