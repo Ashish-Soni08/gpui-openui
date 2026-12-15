@@ -18,24 +18,10 @@ pub fn parse(input: &str) -> ParseResult {
     program.host_context = extracted.host_context;
     program.has_end_marker = extracted.has_end_marker;
 
-    let mut errors = p.errors;
+    let errors = p.errors;
     let incomplete = lex.unterminated_string || extracted.incomplete_fence || p.saw_incomplete;
 
-    // Collect unresolved references and orphaned statements.
     let (unresolved, orphaned) = analyze_references(&program);
-
-    if !program.statements.contains_key("root")
-        && program.statements.is_empty()
-        && !input.trim().is_empty()
-    {
-        errors.push(ParseError {
-            code: ErrorCode::NoRoot,
-            message: "No root statement or valid component statements found".into(),
-            statement_id: None,
-            line: None,
-        });
-    }
-
     let statement_count = program.statements.len();
     let parse_time_us = start.elapsed().as_micros() as u64;
 
@@ -53,10 +39,6 @@ pub fn parse(input: &str) -> ParseResult {
 }
 
 /// Incremental streaming parser for OpenUI Lang 1.0.
-///
-/// Accumulates chunks as they arrive over SSE or a demo stream and re-parses
-/// cleanly on every push, auto-closing incomplete expressions so the GPUI view
-/// updates progressively on every token.
 #[derive(Debug, Clone, Default)]
 pub struct StreamingParser {
     buffer: String,
@@ -70,8 +52,6 @@ impl StreamingParser {
         Self::default()
     }
 
-    /// Push a new text chunk (a single token, several tokens, or multiple lines)
-    /// and return the latest parsed `ParseResult`.
     pub fn push(&mut self, chunk: &str) -> &ParseResult {
         if !chunk.is_empty() {
             self.buffer.push_str(chunk);
@@ -84,7 +64,6 @@ impl StreamingParser {
         &self.last_result
     }
 
-    /// Replace the entire buffer and parse immediately.
     pub fn set_source(&mut self, source: &str) -> &ParseResult {
         self.buffer.clear();
         self.buffer.push_str(source);
@@ -94,7 +73,6 @@ impl StreamingParser {
         &self.last_result
     }
 
-    /// Apply an incremental edit patch (OpenUI Lang 1.0 `merge_statements` semantics).
     pub fn apply_patch(&mut self, patch_source: &str) -> &ParseResult {
         let patch = parse(patch_source);
         let merged = merge_programs(&self.last_result.program, &patch.program);
@@ -114,15 +92,14 @@ impl StreamingParser {
         &self.last_result
     }
 
-    /// Mark the stream as complete and run a final parse pass.
+    /// Mark the stream as complete and run a final parse pass (preserving `incomplete` if syntax
+    /// itself is genuinely truncated at EOF, e.g. an unclosed string literal).
     pub fn finish(&mut self) -> &ParseResult {
         self.finished = true;
         self.last_result = parse(&self.buffer);
-        self.last_result.meta.incomplete = false;
         &self.last_result
     }
 
-    /// Reset all accumulated input and state.
     pub fn reset(&mut self) {
         self.buffer.clear();
         self.chunk_count = 0;
@@ -148,46 +125,55 @@ impl StreamingParser {
 }
 
 /// Merge an incremental patch program onto a base program (OpenUI Lang 1.0 editing semantics):
-/// - Existing statements reassigned in `patch` are replaced.
-/// - Statements assigned to `null` in `patch` are deleted.
-/// - Unreferenced orphaned statements are garbage-collected if `root` exists.
+/// - Existing statements reassigned in `patch` are replaced in place (preserving declaration order).
+/// - Statements assigned to `null` (including `$state = null`) are deleted.
+/// - When `root` exists, unreachable non-state statements are garbage-collected.
+/// - When `root` does NOT exist, no garbage collection runs (per `editing/006-no-root-statement-no-gc`).
 pub fn merge_programs(base: &Program, patch: &Program) -> Program {
     let mut merged = base.clone();
 
-    for (name, stmt) in &patch.statements {
-        if matches!(stmt.expr, Expr::Null) && stmt.kind != StatementKind::State {
+    for name in &patch.order {
+        let Some(stmt) = patch.statements.get(name) else {
+            continue;
+        };
+        if matches!(stmt.expr, Expr::Null) {
             merged.statements.shift_remove(name);
             merged.order.retain(|n| n != name);
             merged.queries.shift_remove(name);
             merged.mutations.shift_remove(name);
+            if let Some(raw_state) = name.strip_prefix('$') {
+                merged.state_declarations.shift_remove(raw_state);
+            }
         } else {
             merged.statements.insert(name.clone(), stmt.clone());
             if !merged.order.contains(name) {
                 merged.order.push(name.clone());
             }
+            if let Some(raw_state) = name.strip_prefix('$')
+                && let Some(expr) = patch.state_declarations.get(raw_state)
+            {
+                merged
+                    .state_declarations
+                    .insert(raw_state.to_string(), expr.clone());
+            }
             if let Some(q) = patch.queries.get(name) {
                 merged.queries.insert(name.clone(), q.clone());
+            } else {
+                merged.queries.shift_remove(name);
             }
             if let Some(m) = patch.mutations.get(name) {
                 merged.mutations.insert(name.clone(), m.clone());
+            } else {
+                merged.mutations.shift_remove(name);
             }
         }
     }
 
-    for (var, expr) in &patch.state_declarations {
-        if matches!(expr, Expr::Null) {
-            merged.state_declarations.shift_remove(var);
-        } else {
-            merged.state_declarations.insert(var.clone(), expr.clone());
-        }
-    }
-
-    // Garbage collect unreachable non-state statements when `root` exists.
     if merged.statements.contains_key("root") {
         let reachable = collect_reachable(&merged, "root");
         let to_remove: Vec<String> = merged
-            .statements
-            .keys()
+            .order
+            .iter()
             .filter(|k| {
                 !k.starts_with('$')
                     && !reachable.contains(*k)
@@ -259,8 +245,6 @@ impl<'a> Parser<'a> {
         }
     }
 
-    /// True if the current position (after optional newlines) begins a new top-level statement:
-    /// `ident = ...` or `$var = ...`.
     fn at_statement_start(&self) -> bool {
         let first = self.peek_n_skip_newlines(0);
         let second = self.peek_n_skip_newlines(1);
@@ -283,22 +267,19 @@ impl<'a> Parser<'a> {
             };
 
             let stmt_line = tok.line;
-            let (id, is_state) = match &tok.kind {
+            let (id, is_dollar) = match &tok.kind {
                 TokenKind::Ident(name) => (name.clone(), false),
                 TokenKind::StateIdent(name) => (format!("${name}"), true),
                 _ => {
-                    // Skip non-assignment line (e.g. stray prose or trailing fragment during streaming).
                     self.skip_to_next_line();
                     continue;
                 }
             };
 
-            // Must be followed by `=`.
             if !matches!(
                 self.tokens.get(self.pos + 1).map(|t| &t.kind),
                 Some(TokenKind::Assign)
             ) {
-                // Likely a partial identifier still streaming on the last line!
                 if self.pos + 1 >= self.tokens.len() {
                     self.saw_incomplete = true;
                     break;
@@ -307,12 +288,10 @@ impl<'a> Parser<'a> {
                 continue;
             }
 
-            // Consume `<id>` and `=`.
             self.pos += 2;
             self.skip_newlines();
 
             if self.peek().is_none() || self.at_statement_start() {
-                // `foo = ` at EOF during streaming.
                 self.saw_incomplete = true;
                 continue;
             }
@@ -323,7 +302,17 @@ impl<'a> Parser<'a> {
             let stmt_incomplete = self.saw_incomplete;
             self.saw_incomplete = prev_incomplete || stmt_incomplete;
 
-            let kind = if is_state {
+            // Per evaluation/012-kind-query-dollar-name: `$items = Query(...)` is a Query, NOT a `$state` declaration!
+            let is_query = matches!(&expr, Expr::ComponentCall { name, .. } if name == "Query");
+            let is_mutation =
+                matches!(&expr, Expr::ComponentCall { name, .. } if name == "Mutation");
+            let is_state = is_dollar && !is_query && !is_mutation;
+
+            let kind = if is_query {
+                StatementKind::Query
+            } else if is_mutation {
+                StatementKind::Mutation
+            } else if is_state {
                 StatementKind::State
             } else {
                 classify_expr(&expr)
@@ -364,11 +353,12 @@ impl<'a> Parser<'a> {
                 incomplete: stmt_incomplete,
             };
 
+            let existed = program.statements.contains_key(&id);
             program.statements.insert(id.clone(), stmt);
-            program.order.retain(|n| n != &id);
-            program.order.push(id);
+            if !existed {
+                program.order.push(id);
+            }
 
-            // Consume trailing tokens until newline if any stray tokens remain on the line.
             if matches!(self.peek_kind(), Some(TokenKind::Newline)) {
                 self.pos += 1;
             }
@@ -387,14 +377,10 @@ impl<'a> Parser<'a> {
         }
     }
 
-    /// Pratt / precedence-climbing expression parser supporting full OpenUI Lang 1.0 grammar:
-    /// ternary (`? :`), `||`, `&&`, `== !=`, `< <= > >=`, `+ -`, `* / %`, unary `! -`, member `.`.
     fn parse_expr(&mut self, min_prec: u8) -> Expr {
         let mut lhs = self.parse_unary();
 
         loop {
-            // Allow multiline continuation for ternary `?`, `:`, or binary operators
-            // when the next non-newline token is a continuation operator and not a new statement.
             let saved = self.pos;
             if matches!(self.peek_kind(), Some(TokenKind::Newline)) {
                 self.skip_newlines();
@@ -415,7 +401,7 @@ impl<'a> Parser<'a> {
                 }
             }
 
-            // Ternary operator (lowest precedence = 1, right-associative).
+            // Ternary operator
             if min_prec <= 1 && matches!(self.peek_kind(), Some(TokenKind::Question)) {
                 self.pos += 1;
                 self.skip_newlines();
@@ -451,7 +437,6 @@ impl<'a> Parser<'a> {
                 continue;
             }
 
-            // Binary operator
             let Some((op, prec)) = self.peek_binary_op() else {
                 break;
             };
@@ -524,43 +509,67 @@ impl<'a> Parser<'a> {
     fn parse_postfix(&mut self) -> Expr {
         let mut expr = self.parse_primary();
 
-        // Member access: `a.b.c` or `items.0`
-        while matches!(self.peek_kind(), Some(TokenKind::Dot)) {
-            self.pos += 1;
-            match self.peek_kind().cloned() {
-                Some(TokenKind::Ident(field)) => {
+        loop {
+            match self.peek_kind() {
+                Some(TokenKind::Dot) => {
                     self.pos += 1;
-                    expr = Expr::Member {
+                    match self.peek_kind().cloned() {
+                        Some(TokenKind::Ident(field)) => {
+                            self.pos += 1;
+                            expr = Expr::Member {
+                                object: Box::new(expr),
+                                field,
+                            };
+                        }
+                        Some(TokenKind::Number(n)) => {
+                            self.pos += 1;
+                            expr = Expr::Member {
+                                object: Box::new(expr),
+                                field: format!("{}", n.trunc() as i64),
+                            };
+                        }
+                        Some(TokenKind::Bool(b)) => {
+                            self.pos += 1;
+                            expr = Expr::Member {
+                                object: Box::new(expr),
+                                field: b.to_string(),
+                            };
+                        }
+                        Some(TokenKind::Null) => {
+                            self.pos += 1;
+                            expr = Expr::Member {
+                                object: Box::new(expr),
+                                field: "null".into(),
+                            };
+                        }
+                        _ => {
+                            self.saw_incomplete = true;
+                            break;
+                        }
+                    }
+                }
+                Some(TokenKind::LBracket) => {
+                    // Bracket index access: `rows[1]`, `o["k"]`, `m[1][0]`
+                    self.pos += 1;
+                    self.skip_newlines();
+                    let index = if self.peek().is_none() || self.at_statement_start() {
+                        self.saw_incomplete = true;
+                        Expr::Null
+                    } else {
+                        self.parse_expr(0)
+                    };
+                    self.skip_newlines();
+                    if matches!(self.peek_kind(), Some(TokenKind::RBracket)) {
+                        self.pos += 1;
+                    } else {
+                        self.saw_incomplete = true;
+                    }
+                    expr = Expr::Index {
                         object: Box::new(expr),
-                        field,
+                        index: Box::new(index),
                     };
                 }
-                Some(TokenKind::Number(n)) => {
-                    self.pos += 1;
-                    expr = Expr::Member {
-                        object: Box::new(expr),
-                        field: format!("{}", n.trunc() as i64),
-                    };
-                }
-                Some(TokenKind::Bool(b)) => {
-                    self.pos += 1;
-                    expr = Expr::Member {
-                        object: Box::new(expr),
-                        field: b.to_string(),
-                    };
-                }
-                Some(TokenKind::Null) => {
-                    self.pos += 1;
-                    expr = Expr::Member {
-                        object: Box::new(expr),
-                        field: "null".into(),
-                    };
-                }
-                _ => {
-                    // Trailing dot while streaming (`data.`).
-                    self.saw_incomplete = true;
-                    break;
-                }
+                _ => break,
             }
         }
 
@@ -628,12 +637,12 @@ impl<'a> Parser<'a> {
             TokenKind::LBracket => self.parse_array(),
             TokenKind::LBrace => self.parse_object(),
             _ => {
-                self.errors.push(ParseError {
-                    code: ErrorCode::SyntaxError,
-                    message: format!("Unexpected token {:?} on line {}", tok.kind, tok.line),
-                    statement_id: None,
-                    line: Some(tok.line),
-                });
+                self.errors.push(ParseError::simple(
+                    ErrorCode::SyntaxError,
+                    format!("Unexpected token {:?} on line {}", tok.kind, tok.line),
+                    None,
+                    Some(tok.line),
+                ));
                 self.advance();
                 Expr::Null
             }
@@ -641,7 +650,6 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_arg_list(&mut self) -> Vec<Expr> {
-        // Consume `(`
         self.pos += 1;
         let mut args = Vec::new();
 
@@ -658,7 +666,6 @@ impl<'a> Parser<'a> {
                 }
                 _ => {
                     if self.at_statement_start() {
-                        // Previous statement never closed its `)` before a new statement started.
                         self.saw_incomplete = true;
                         break;
                     }
@@ -669,10 +676,11 @@ impl<'a> Parser<'a> {
                     } else if matches!(self.peek_kind(), Some(TokenKind::RParen)) {
                         self.pos += 1;
                         break;
-                    } else {
+                    } else if self.peek().is_none() || self.at_statement_start() {
                         self.saw_incomplete = true;
                         break;
                     }
+                    // Otherwise allow comma-less recovery to next arg (per grammar/008).
                 }
             }
         }
@@ -681,7 +689,6 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_array(&mut self) -> Expr {
-        // Consume `[`
         self.pos += 1;
         let mut items = Vec::new();
 
@@ -708,10 +715,11 @@ impl<'a> Parser<'a> {
                     } else if matches!(self.peek_kind(), Some(TokenKind::RBracket)) {
                         self.pos += 1;
                         break;
-                    } else {
+                    } else if self.peek().is_none() || self.at_statement_start() {
                         self.saw_incomplete = true;
                         break;
                     }
+                    // Comma-less adjacent element recovery (per grammar/008 `[Table(...) Text("end"),]`).
                 }
             }
         }
@@ -720,13 +728,12 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_object(&mut self) -> Expr {
-        // Consume `{`
         self.pos += 1;
         let mut entries = Vec::new();
 
         loop {
             self.skip_newlines();
-            match self.peek_kind().cloned() {
+            let key = match self.peek_kind().cloned() {
                 None => {
                     self.saw_incomplete = true;
                     break;
@@ -737,58 +744,55 @@ impl<'a> Parser<'a> {
                 }
                 Some(TokenKind::Ident(k)) | Some(TokenKind::String(k)) => {
                     self.pos += 1;
-                    self.skip_newlines();
-                    if matches!(self.peek_kind(), Some(TokenKind::Colon)) {
-                        self.pos += 1;
-                        self.skip_newlines();
-                        if self.peek().is_none() || self.at_statement_start() {
-                            self.saw_incomplete = true;
-                            entries.push((k, Expr::Null));
-                            break;
-                        }
-                        let val = self.parse_expr(0);
-                        entries.push((k, val));
-                    } else {
-                        // Shorthand or incomplete `{key` during streaming.
-                        self.saw_incomplete = true;
-                        entries.push((k, Expr::Null));
-                    }
-                    self.skip_newlines();
-                    if matches!(self.peek_kind(), Some(TokenKind::Comma)) {
-                        self.pos += 1;
-                    } else if matches!(self.peek_kind(), Some(TokenKind::RBrace)) {
-                        self.pos += 1;
-                        break;
-                    } else {
-                        self.saw_incomplete = true;
-                        break;
-                    }
+                    k
+                }
+                Some(TokenKind::StateIdent(k)) => {
+                    self.pos += 1;
+                    k
                 }
                 Some(TokenKind::Number(n)) => {
-                    let k = format!("{}", n.trunc() as i64);
                     self.pos += 1;
-                    self.skip_newlines();
-                    if matches!(self.peek_kind(), Some(TokenKind::Colon)) {
-                        self.pos += 1;
-                        self.skip_newlines();
-                        let val = self.parse_expr(0);
-                        entries.push((k, val));
-                    }
-                    self.skip_newlines();
-                    if matches!(self.peek_kind(), Some(TokenKind::Comma)) {
-                        self.pos += 1;
-                    } else if matches!(self.peek_kind(), Some(TokenKind::RBrace)) {
-                        self.pos += 1;
-                        break;
-                    } else {
-                        self.saw_incomplete = true;
-                        break;
-                    }
+                    format!("{}", n.trunc() as i64)
+                }
+                Some(TokenKind::Bool(b)) => {
+                    self.pos += 1;
+                    b.to_string()
+                }
+                Some(TokenKind::Null) => {
+                    self.pos += 1;
+                    "null".into()
                 }
                 _ => {
                     self.saw_incomplete = true;
                     break;
                 }
+            };
+
+            self.skip_newlines();
+            if matches!(self.peek_kind(), Some(TokenKind::Colon)) {
+                self.pos += 1;
+                self.skip_newlines();
+                if self.peek().is_none() || self.at_statement_start() {
+                    self.saw_incomplete = true;
+                    entries.push((key, Expr::Null));
+                    break;
+                }
+                let val = self.parse_expr(0);
+                entries.push((key, val));
+            } else {
+                self.saw_incomplete = true;
+                entries.push((key, Expr::Null));
+            }
+
+            self.skip_newlines();
+            if matches!(self.peek_kind(), Some(TokenKind::Comma)) {
+                self.pos += 1;
+            } else if matches!(self.peek_kind(), Some(TokenKind::RBrace)) {
+                self.pos += 1;
+                break;
+            } else if self.peek().is_none() || self.at_statement_start() {
+                self.saw_incomplete = true;
+                break;
             }
         }
 
@@ -805,7 +809,11 @@ fn classify_expr(expr: &Expr) -> StatementKind {
     }
 }
 
-fn analyze_references(program: &Program) -> (Vec<String>, Vec<String>) {
+/// Analyze unresolved references and orphaned statements for a given entry statement.
+pub fn analyze_references_for_entry(
+    program: &Program,
+    entry: Option<&str>,
+) -> (Vec<String>, Vec<String>) {
     let mut unresolved = Vec::new();
     let mut unresolved_seen = HashSet::new();
 
@@ -820,13 +828,13 @@ fn analyze_references(program: &Program) -> (Vec<String>, Vec<String>) {
         );
     }
 
-    let orphaned = if program.statements.contains_key("root") {
-        let reachable = collect_reachable(program, "root");
+    let orphaned = if let Some(entry_id) = entry {
+        let reachable = collect_reachable(program, entry_id);
         program
-            .statements
-            .keys()
+            .order
+            .iter()
             .filter(|k| {
-                *k != "root"
+                *k != entry_id
                     && !k.starts_with('$')
                     && !reachable.contains(*k)
                     && !program.queries.contains_key(*k)
@@ -839,6 +847,15 @@ fn analyze_references(program: &Program) -> (Vec<String>, Vec<String>) {
     };
 
     (unresolved, orphaned)
+}
+
+fn analyze_references(program: &Program) -> (Vec<String>, Vec<String>) {
+    let entry = if program.statements.contains_key("root") {
+        Some("root")
+    } else {
+        None
+    };
+    analyze_references_for_entry(program, entry)
 }
 
 fn collect_unresolved(
@@ -894,6 +911,10 @@ fn collect_unresolved(
         Expr::Member { object, .. } => {
             collect_unresolved(object, program, loop_vars, out, seen);
         }
+        Expr::Index { object, index } => {
+            collect_unresolved(object, program, loop_vars, out, seen);
+            collect_unresolved(index, program, loop_vars, out, seen);
+        }
         Expr::Unary { operand, .. } => {
             collect_unresolved(operand, program, loop_vars, out, seen);
         }
@@ -911,6 +932,65 @@ fn collect_unresolved(
             collect_unresolved(else_branch, program, loop_vars, out, seen);
         }
         Expr::Null | Expr::Bool(_) | Expr::Number(_) | Expr::String(_) | Expr::StateRef(_) => {}
+    }
+}
+
+/// Collect all `$variable` names referenced anywhere in a `Program` (for auto-declaration).
+pub fn collect_referenced_state_vars(program: &Program) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for stmt in program.statements.values() {
+        collect_state_vars_expr(&stmt.expr, program, &mut out, &mut seen);
+    }
+    out
+}
+
+fn collect_state_vars_expr(
+    expr: &Expr,
+    program: &Program,
+    out: &mut Vec<String>,
+    seen: &mut HashSet<String>,
+) {
+    match expr {
+        Expr::StateRef(name) => {
+            let full = format!("${name}");
+            // Do not auto-declare a `$query` or `$mutation` as state.
+            if !program.queries.contains_key(&full)
+                && !program.mutations.contains_key(&full)
+                && seen.insert(name.clone())
+            {
+                out.push(name.clone());
+            }
+        }
+        Expr::Array(items) => items
+            .iter()
+            .for_each(|i| collect_state_vars_expr(i, program, out, seen)),
+        Expr::Object(entries) => entries
+            .iter()
+            .for_each(|(_, v)| collect_state_vars_expr(v, program, out, seen)),
+        Expr::ComponentCall { args, .. } | Expr::AtCall { args, .. } => args
+            .iter()
+            .for_each(|a| collect_state_vars_expr(a, program, out, seen)),
+        Expr::Member { object, .. } => collect_state_vars_expr(object, program, out, seen),
+        Expr::Index { object, index } => {
+            collect_state_vars_expr(object, program, out, seen);
+            collect_state_vars_expr(index, program, out, seen);
+        }
+        Expr::Unary { operand, .. } => collect_state_vars_expr(operand, program, out, seen),
+        Expr::Binary { left, right, .. } => {
+            collect_state_vars_expr(left, program, out, seen);
+            collect_state_vars_expr(right, program, out, seen);
+        }
+        Expr::Ternary {
+            condition,
+            then_branch,
+            else_branch,
+        } => {
+            collect_state_vars_expr(condition, program, out, seen);
+            collect_state_vars_expr(then_branch, program, out, seen);
+            collect_state_vars_expr(else_branch, program, out, seen);
+        }
+        Expr::Null | Expr::Bool(_) | Expr::Number(_) | Expr::String(_) | Expr::Ref(_) => {}
     }
 }
 
@@ -939,12 +1019,17 @@ fn collect_reachable(program: &Program, entry: &str) -> HashSet<String> {
 fn collect_refs(expr: &Expr, out: &mut Vec<String>) {
     match expr {
         Expr::Ref(name) => out.push(name.clone()),
+        Expr::StateRef(name) => out.push(format!("${name}")),
         Expr::Array(items) => items.iter().for_each(|i| collect_refs(i, out)),
         Expr::Object(entries) => entries.iter().for_each(|(_, v)| collect_refs(v, out)),
         Expr::ComponentCall { args, .. } | Expr::AtCall { args, .. } => {
             args.iter().for_each(|a| collect_refs(a, out));
         }
         Expr::Member { object, .. } => collect_refs(object, out),
+        Expr::Index { object, index } => {
+            collect_refs(object, out);
+            collect_refs(index, out);
+        }
         Expr::Unary { operand, .. } => collect_refs(operand, out),
         Expr::Binary { left, right, .. } => {
             collect_refs(left, out);
@@ -959,6 +1044,6 @@ fn collect_refs(expr: &Expr, out: &mut Vec<String>) {
             collect_refs(then_branch, out);
             collect_refs(else_branch, out);
         }
-        Expr::Null | Expr::Bool(_) | Expr::Number(_) | Expr::String(_) | Expr::StateRef(_) => {}
+        Expr::Null | Expr::Bool(_) | Expr::Number(_) | Expr::String(_) => {}
     }
 }

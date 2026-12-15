@@ -56,18 +56,25 @@ impl FunctionRegistry {
         is_builtin_function(name) || self.custom.contains_key(name)
     }
 
+    pub fn has_custom(&self, name: &str) -> bool {
+        self.custom.contains_key(name)
+    }
+
     /// Call either a built-in function (checked first) or a registered custom function.
+    /// When `strict_builtins_only` is true, only official OpenUI 1.0 core built-ins run before custom lookup.
     pub fn call(&self, name: &str, args: &[Value]) -> Option<Result<Value, String>> {
-        if let Some(res) = call_builtin(name, args) {
+        if let Some(res) = call_core_builtin(name, args) {
             return Some(res);
         }
-        self.custom.get(name).map(|def| (def.func)(args))
+        if let Some(def) = self.custom.get(name) {
+            return Some((def.func)(args));
+        }
+        call_extended_builtin(name, args)
     }
 }
 
-/// Returns true if `name` is a built-in OpenUI Lang 1.0 `@Function` (excluding `@Each`,
-/// which is evaluated lazily with loop scope inside the evaluator).
-pub fn is_builtin_function(name: &str) -> bool {
+/// Official OpenUI Lang 1.0 core built-in functions (cannot be shadowed by custom functions).
+pub fn is_core_builtin_function(name: &str) -> bool {
     matches!(
         name,
         "Count"
@@ -84,16 +91,24 @@ pub fn is_builtin_function(name: &str) -> bool {
             | "Floor"
             | "Ceil"
             | "Each"
-            | "Format"
-            | "If"
-            | "Upper"
-            | "Lower"
-            | "Join"
-            | "Length"
-            | "Slice"
-            | "Concat"
-            | "Coalesce"
     )
+}
+
+/// Returns true if `name` is a built-in or convenience `@Function`.
+pub fn is_builtin_function(name: &str) -> bool {
+    is_core_builtin_function(name)
+        || matches!(
+            name,
+            "Format"
+                | "If"
+                | "Upper"
+                | "Lower"
+                | "Join"
+                | "Length"
+                | "Slice"
+                | "Concat"
+                | "Coalesce"
+        )
 }
 
 /// Returns true if `name` is one of the OpenUI Lang 1.0 built-in actions.
@@ -104,9 +119,9 @@ pub fn is_builtin_action(name: &str) -> bool {
     )
 }
 
-fn call_builtin(name: &str, args: &[Value]) -> Option<Result<Value, String>> {
+fn call_core_builtin(name: &str, args: &[Value]) -> Option<Result<Value, String>> {
     let val = match name {
-        "Count" | "Length" => match args.first() {
+        "Count" => match args.first() {
             Some(Value::Array(items)) => Value::Number(items.len() as f64),
             Some(Value::String(s)) => Value::Number(s.chars().count() as f64),
             Some(Value::Object(map)) => Value::Number(map.len() as f64),
@@ -157,6 +172,19 @@ fn call_builtin(name: &str, args: &[Value]) -> Option<Result<Value, String>> {
         "Abs" => map_numeric_or_array(args.first(), f64::abs),
         "Floor" => map_numeric_or_array(args.first(), f64::floor),
         "Ceil" => map_numeric_or_array(args.first(), f64::ceil),
+        _ => return None,
+    };
+    Some(Ok(val))
+}
+
+fn call_extended_builtin(name: &str, args: &[Value]) -> Option<Result<Value, String>> {
+    let val = match name {
+        "Length" => match args.first() {
+            Some(Value::Array(items)) => Value::Number(items.len() as f64),
+            Some(Value::String(s)) => Value::Number(s.chars().count() as f64),
+            Some(Value::Object(map)) => Value::Number(map.len() as f64),
+            _ => Value::Number(0.0),
+        },
         "Format" => eval_format(args),
         "If" => {
             let cond = args.first().map(Value::is_truthy).unwrap_or(false);
@@ -277,8 +305,12 @@ fn eval_filter(args: &[Value]) -> Value {
 }
 
 fn eval_sort(args: &[Value]) -> Value {
-    let Some(Value::Array(items)) = args.first() else {
+    let Some(first) = args.first() else {
         return Value::Array(Vec::new());
+    };
+    // Per evaluation/008-builtin-sort-locale: non-array input returns unchanged.
+    let Value::Array(items) = first else {
+        return first.clone();
     };
     let field = args
         .get(1)
@@ -302,10 +334,74 @@ fn eval_sort(args: &[Value]) -> Value {
         } else {
             extract_field(b, &field)
         };
-        let ord = compare_values(&va, &vb);
+        let ord = compare_sort_values(&va, &vb);
         if desc { ord.reverse() } else { ord }
     });
     Value::Array(out)
+}
+
+/// Locale + numeric aware comparator matching JS `String(a ?? "").localeCompare(String(b ?? ""), undefined, { numeric: true })`.
+fn compare_sort_values(a: &Value, b: &Value) -> std::cmp::Ordering {
+    match (a, b) {
+        (Value::Number(na), Value::Number(nb)) => {
+            na.partial_cmp(nb).unwrap_or(std::cmp::Ordering::Equal)
+        }
+        _ => {
+            let sa = a.to_display_string();
+            let sb = b.to_display_string();
+            locale_numeric_cmp(&sa, &sb)
+        }
+    }
+}
+
+fn fold_base_char(c: char) -> char {
+    match c.to_lowercase().next().unwrap_or(c) {
+        'á' | 'à' | 'â' | 'ä' | 'ã' | 'å' => 'a',
+        'é' | 'è' | 'ê' | 'ë' => 'e',
+        'í' | 'ì' | 'î' | 'ï' => 'i',
+        'ó' | 'ò' | 'ô' | 'ö' | 'õ' => 'o',
+        'ú' | 'ù' | 'û' | 'ü' => 'u',
+        'ñ' => 'n',
+        'ç' => 'c',
+        other => other,
+    }
+}
+
+fn locale_numeric_cmp(a: &str, b: &str) -> std::cmp::Ordering {
+    // Pure numeric strings compare numerically (e.g. "9" < "10" < "100").
+    if let (Ok(na), Ok(nb)) = (a.trim().parse::<f64>(), b.trim().parse::<f64>())
+        && !a.trim().is_empty()
+        && !b.trim().is_empty()
+        && let Some(ord) = na.partial_cmp(&nb)
+        && ord != std::cmp::Ordering::Equal
+    {
+        return ord;
+    }
+
+    // Primary: accent-folded lowercase comparison.
+    let fa: String = a.chars().map(fold_base_char).collect();
+    let fb: String = b.chars().map(fold_base_char).collect();
+    let prim = fa.cmp(&fb);
+    if prim != std::cmp::Ordering::Equal {
+        return prim;
+    }
+
+    // Secondary: lowercase before uppercase (matches en-US localeCompare where "b" < "B").
+    for (ca, cb) in a.chars().zip(b.chars()) {
+        if ca != cb {
+            let la = ca.is_lowercase();
+            let lb = cb.is_lowercase();
+            if la != lb {
+                return if la {
+                    std::cmp::Ordering::Less
+                } else {
+                    std::cmp::Ordering::Greater
+                };
+            }
+            return ca.cmp(&cb);
+        }
+    }
+    a.len().cmp(&b.len())
 }
 
 fn eval_format(args: &[Value]) -> Value {
@@ -436,17 +532,30 @@ fn matches_filter(actual: &Value, op: &str, target: &Value) -> bool {
     }
 }
 
+/// Loose equality per OpenUI Lang 1.0 (`evaluation/005-op-coerce-values`):
+/// `5 == "5"` -> true, `"" == 0` -> true, `null == 0` -> false, `null == null` -> true.
 pub fn values_equal(a: &Value, b: &Value) -> bool {
     match (a, b) {
         (Value::Null, Value::Null) => true,
+        (Value::Null, _) | (_, Value::Null) => false,
         (Value::Bool(x), Value::Bool(y)) => x == y,
         (Value::Number(x), Value::Number(y)) => (x - y).abs() < 1e-9,
         (Value::String(x), Value::String(y)) => x == y,
-        (Value::Number(x), Value::String(y)) | (Value::String(y), Value::Number(x)) => y
-            .trim()
-            .parse::<f64>()
-            .map(|p| (x - p).abs() < 1e-9)
-            .unwrap_or(false),
+        (Value::Number(x), Value::String(y)) | (Value::String(y), Value::Number(x)) => {
+            let trimmed = y.trim();
+            if trimmed.is_empty() {
+                *x == 0.0
+            } else {
+                trimmed
+                    .parse::<f64>()
+                    .map(|p| (x - p).abs() < 1e-9)
+                    .unwrap_or(false)
+            }
+        }
+        (Value::Bool(x), Value::Number(y)) | (Value::Number(y), Value::Bool(x)) => {
+            let bx = if *x { 1.0 } else { 0.0 };
+            (bx - y).abs() < 1e-9
+        }
         _ => a == b,
     }
 }

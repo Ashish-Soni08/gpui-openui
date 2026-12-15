@@ -55,10 +55,7 @@ pub struct ExtractedDocument {
 /// `]]>openui:end`) and extract fenced OpenUI code blocks (` ```openui ` / ` ```openui-lang ` / ` ``` `)
 /// when prose surrounds the program.
 pub fn extract_document(raw: &str) -> ExtractedDocument {
-    // Normalize CRLF -> LF.
     let normalized = raw.replace("\r\n", "\n");
-
-    // Per 1.0 spec: a `]]>openui:content` marker in the middle of a line is moved onto its own line.
     let normalized = normalized.replace("]]>openui:content", "\n]]>openui:content");
 
     let mut has_markers = false;
@@ -115,7 +112,6 @@ pub fn extract_document(raw: &str) -> ExtractedDocument {
         content_sections.push(current_content);
     }
 
-    // Per 1.0 spec: with several `content` sections, the last one wins.
     let body = if has_markers {
         content_sections.pop().unwrap_or_default()
     } else {
@@ -128,7 +124,6 @@ pub fn extract_document(raw: &str) -> ExtractedDocument {
         serde_json::from_str::<serde_json::Value>(context_buf.trim()).ok()
     };
 
-    // Extract fenced code blocks if present (joining multiple blocks per conformance grammar/003).
     let (source, incomplete_fence) = extract_fenced_blocks(&body);
 
     ExtractedDocument {
@@ -182,7 +177,9 @@ fn extract_fenced_blocks(input: &str) -> (String, bool) {
         if in_fence && !current.is_empty() {
             blocks.push(current);
         }
-        (blocks.join("\n"), in_fence)
+        // Per grammar/003-fence-multiple-joined: an unclosed fence whose statements are complete
+        // is NOT considered incomplete.
+        (blocks.join("\n"), false)
     } else {
         (input.to_string(), false)
     }
@@ -197,9 +194,9 @@ pub struct LexOutput {
 }
 
 /// Tokenize an OpenUI Lang 1.0 document with streaming resilience:
-/// - Strips `//` line comments outside string literals
-/// - Handles escape sequences (`\"`, `\\`, `\n`, `\t`, `\r`, `\uXXXX`)
-/// - Safely recovers from truncated strings or trailing backslashes at EOF
+/// - Strips `//` and `#` line comments outside string literals
+/// - Handles single and double quoted strings with full escapes (`\"`, `\'`, `\\`, `\n`, `\t`, `\r`, `\uXXXX`)
+/// - Safely preserves a trailing truncated backslash at EOF (`"a\` -> `"a\\"`, `unterminated_string = true`)
 pub fn tokenize(input: &str) -> LexOutput {
     let bytes = input.as_bytes();
     let len = bytes.len();
@@ -228,16 +225,16 @@ pub fn tokenize(input: &str) -> LexOutput {
             continue;
         }
 
-        // Line comment `// ...`
-        if b == b'/' && i + 1 < len && bytes[i + 1] == b'/' {
-            i += 2;
+        // Line comment `// ...` or `# ...`
+        if (b == b'/' && i + 1 < len && bytes[i + 1] == b'/') || b == b'#' {
+            i += if b == b'#' { 1 } else { 2 };
             while i < len && bytes[i] != b'\n' {
                 i += 1;
             }
             continue;
         }
 
-        // String literal `"..."` (or `'...'` for resilience)
+        // String literal `"..."` or `'...'`
         if b == b'"' || b == b'\'' {
             let quote = b;
             let start_line = line;
@@ -255,7 +252,8 @@ pub fn tokenize(input: &str) -> LexOutput {
                 if ch == b'\\' {
                     i += 1;
                     if i >= len {
-                        // Truncated escape sequence at EOF during streaming.
+                        // Per streaming/006-truncated-string-escape: preserve trailing literal backslash.
+                        out.push('\\');
                         unterminated_string = true;
                         break;
                     }
@@ -300,7 +298,6 @@ pub fn tokenize(input: &str) -> LexOutput {
                                     continue;
                                 }
                             } else {
-                                // Partial \uXX at end of streaming chunk.
                                 unterminated_string = true;
                                 i = len;
                                 break;
@@ -315,7 +312,6 @@ pub fn tokenize(input: &str) -> LexOutput {
                     if ch == b'\n' {
                         line += 1;
                     }
-                    // Decode UTF-8 char properly.
                     if let Some(c) = input[i..].chars().next() {
                         out.push(c);
                         i += c.len_utf8();
@@ -461,7 +457,7 @@ pub fn tokenize(input: &str) -> LexOutput {
         if let Some(kind) = one_kind {
             tokens.push(Token { kind, line });
         }
-        // Unknown characters are skipped cleanly per grammar resilience rules.
+        // Unknown characters (such as `;`) are skipped cleanly per grammar/006.
         i += 1;
     }
 

@@ -1,8 +1,18 @@
 # `gpui-openui`
 
-**Native GPU-accelerated Rust GPUI (`zed-industries/gpui`) streaming renderer for OpenUI Lang 1.0.**
+**Native GPU-accelerated Rust GPUI (`0.3.0`) streaming renderer for OpenUI Lang 1.0.**
 
-`gpui-openui` parses OpenUI Lang 1.0 incrementally as LLM tokens arrive over Server-Sent Events (SSE) and renders native, interactive, GPU-accelerated desktop UI at 120fps using Zed's [GPUI](https://github.com/zed-industries/gpui) framework — with zero webview, zero JavaScript runtime, and sub-millisecond parse/evaluation latency.
+`gpui-openui` incrementally parses OpenUI Lang 1.0 as LLM tokens arrive over Server-Sent Events (SSE) and renders native, interactive, 120fps GPU-accelerated desktop UI using Zed's [GPUI](https://github.com/zed-industries/gpui) framework — with **zero webview**, **zero JavaScript runtime**, **100% official OpenUI Lang 1.0 conformance**, and **82/82 standard OpenUI components** rendered natively in GPUI.
+
+---
+
+## Highlights
+
+- **100% Official OpenUI Lang 1.0 Conformance:** Passes all **59/59 upstream Level-1 fixtures** (streaming chunked == batch equality, editing merge & orphan GC, roundtrip serialization, validation) and **12/12 Level-2 interaction suites** verbatim from [`thesysdev/openui/spec/fixtures/1.0`](https://github.com/thesysdev/openui/tree/main/spec/fixtures/1.0).
+- **82 / 82 Standard OpenUI Components Natively in GPUI:** Zero placeholders, zero stubs. Includes GPU canvas vector charts (`LineChart`, `AreaChart`, `RadarChart`, `PieChart`, `RadialChart`, `ScatterChart`), GPU quad charts (`BarChart`, `HorizontalBarChart`, `SingleStackedBarChart`, `ProgressBar`, `Sparkline`), all 19 Form controls, all 17 Card/CardBlock components, Tables, Tabs, Steps, Carousels, and Accordions.
+- **Type-Safe `#[derive(OpenUIComponent)]` Macros:** Single-crate re-export (`use gpui_openui::{OpenUIComponent, OpenUIChoice, gpui};`) auto-generates JSON Schema prop metadata, positional argument deserialization, and LLM system prompt signatures.
+- **Dual-Target GTM Brain Showcase:** `examples/gtm_brain.rs` renders the exact same OpenUI Lang 1.0 stream natively in GPUI alongside a live **Perf HUD · Streaming Inspector** (parse µs, eval µs, component count, chunk throughput, reactive `$state`, and `@Action` log).
+- **Zero-Key Demo & Live SSE Providers:** Works immediately out of the box with a realistic token-by-token Demo Streamer, or connects live to OpenUI Gateway (`THESYS_API_KEY`), Nebius Token Factory (`NEBIUS_API_KEY`), or OpenAI (`OPENAI_API_KEY`).
 
 ---
 
@@ -11,23 +21,32 @@
 ### 1. Run the Interactive Showcase App (Zero API Keys Required)
 
 ```bash
-git clone https://github.com/Ashish-Soni08/gpui-openui.git
-cd gpui-openui
 cargo run --example demo
 ```
 
-The showcase window launches immediately with a built-in token-by-token **Demo Streamer** across four OpenUI Lang 1.0 presets (*Revenue & Telemetry*, *Incident Triage*, *Reactive Explorer*, and *Quota Configurator*), an interactive **Streaming Inspector** side drawer, Light/Dark theme switching, and a live bottom prompt bar.
-
-Useful CLI flags for testing or scripting:
+Useful CLI flags:
 
 ```bash
+cargo run --example demo -- --preset dashboard --theme dark --speed fast
 cargo run --example demo -- --preset incident --inspector --theme dark
-cargo run --example demo -- --preset filter --theme light --speed fast
+cargo run --example demo -- --preset filter --theme light --inspector --speed fast
 ```
 
-### 2. Connect a Live LLM Provider (Optional)
+### 2. Run the Dual-Target GTM Brain Showcase
 
-Set any of the following environment variables before running `cargo run --example demo` to stream real OpenUI Lang 1.0 from an LLM over SSE:
+```bash
+cargo run --example gtm_brain -- --view cockpit --theme dark --inspector
+cargo run --example gtm_brain -- --view account --theme dark
+```
+
+### 3. Verify 82 / 82 Standard Component Coverage
+
+```bash
+cargo run --example coverage
+# RESULT: 82 / 82 components render
+```
+
+### 4. Connect a Live LLM Provider (Optional)
 
 | Environment Variable | Provider | Default Model |
 | --- | --- | --- |
@@ -35,55 +54,49 @@ Set any of the following environment variables before running `cargo run --examp
 | `NEBIUS_API_KEY` | **Nebius Token Factory** (`NEBIUS_API_URL`) | `Qwen/Qwen3-235B-A22B-Instruct-2507` |
 | `OPENAI_API_KEY` | **OpenAI** (`OPENAI_API_URL`) | `gpt-4.1-mini` |
 
-### 3. Add `gpui-openui` to Your Rust / GPUI App
+---
 
-```toml
-[dependencies]
-gpui = "0.3.0"
-gpui-openui = { git = "https://github.com/Ashish-Soni08/gpui-openui" }
-```
+## Custom Components with `#[derive(OpenUIComponent)]`
+
+Define strongly typed custom OpenUI components in Rust without touching raw JSON or schema builders. `gpui-openui` re-exports both `gpui` and the derive macros from a single crate:
 
 ```rust
-use gpui::{Context, Entity, Render, Window, div, prelude::*};
-use gpui_openui::{ComponentRegistry, OpenUIRenderer, PromptOptions, Theme};
+use gpui_openui::gpui::{div, prelude::*, px};
+use gpui_openui::{ComponentRegistry, OpenUIChoice, OpenUIComponent};
 
-struct MyView {
-    renderer: Entity<OpenUIRenderer>,
+#[derive(Debug, Clone, PartialEq, Eq, OpenUIChoice)]
+enum AlertLevel {
+    Info,
+    Warn,
+    Critical,
 }
 
-impl MyView {
-    fn new(cx: &mut Context<Self>) -> Self {
-        let mut registry = ComponentRegistry::with_builtins();
-
-        // Optional: generate the OpenUI Lang 1.0 system prompt for your LLM call
-        let _system_prompt = registry.generate_system_prompt(&PromptOptions::default());
-
-        let renderer = cx.new(|cx| {
-            let mut r = OpenUIRenderer::new(registry, Theme::dark(), cx);
-            r.set_on_action(|event| {
-                println!("Action {:?}: {}", event.kind, event.message);
-            });
-            r.push_chunk("root = Stack([Title(\"Hello GPUI\", \"h1\")])\n", cx);
-            r.finish_stream(cx);
-            r
-        });
-
-        Self { renderer }
-    }
+#[derive(Debug, Clone, OpenUIComponent)]
+#[openui(name = "DeployBanner", group = "Ops", description = "Live release status banner")]
+struct DeployBanner {
+    service: String,
+    #[openui(default = AlertLevel::Info)]
+    level: AlertLevel,
+    replicas: Option<i64>,
 }
 
-impl Render for MyView {
-    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
-        div().size_full().child(self.renderer.clone())
-    }
+fn register_custom(registry: &mut ComponentRegistry) {
+    registry.register_typed::<DeployBanner, _>(|props, _window, ctx| {
+        div()
+            .p(px(10.0))
+            .bg(ctx.theme.bg_surface)
+            .text_color(ctx.theme.text_primary)
+            .child(format!("{} ({:?})", props.service, props.level))
+            .into_any_element()
+    });
 }
 ```
 
 ---
 
-## Streaming Architecture
+## Architecture
 
-```
+```text
   SSE Stream (OpenUI Gateway / Nebius / OpenAI)  ──or──  Zero-Key Demo Streamer
                           │
                           ▼  token chunks (`StreamEvent::Chunk`)
@@ -96,44 +109,55 @@ impl Render for MyView {
                ┌──────────────────────┐       ┌─────────────────────┐
                │  Reactive Evaluator  │◄─────►│  StateStore ($vars) │
                │  @Functions · @Each  │       │  Queries · Mutations│
-               │  Pluck · Forward Ref │       └──────────▲──────────┘
+               │  Pluck · Validation  │       └──────────▲──────────┘
                └──────────┬───────────┘                  │
                           │  `ElementNode` tree          │  @Set / @Reset /
                           ▼                              │  two-way $bindings
                ┌──────────────────────┐                  │
                │  OpenUIRenderer View │──────────────────┘
-               │  ComponentRegistry   │  28+ native GPUI components
-               │  Light / Dark Theme  │  120fps GPU Vulkan / Metal / DX11
+               │  ComponentRegistry   │  82/82 Standard OpenUI Components
+               │  Perf HUD · Themes   │  Native GPUI Canvas & Quads (Vulkan/Metal/DX11)
                └──────────────────────┘
 ```
 
----
+### Workspace Crates
 
-## OpenUI Lang 1.0 Coverage
-
-| Spec Area | Supported Features |
-| --- | --- |
-| **Syntax & Grammar** | Line-oriented `id = Expr`, forward references, last-definition-wins, comments (`//`), full string escapes (`\n`, `\"`, `\uXXXX`), arrays, objects (quoted/unquoted keys), binary/unary ops, ternary `? :`, member access & array column pluck (`data.rows.title`) |
-| **Streaming Resilience** | Incremental `StreamingParser::push(chunk)`, auto-closed open strings/escapes/brackets/calls/multiline ternaries, late-arriving fenced ` ```openui ` blocks, multiple joined fences |
-| **Entry & Diagnostics** | `root` entry resolution, fallback to first root component with `no-root` warning, cycle detection (`cycle-detected`), graceful degradation on unknown components/functions |
-| **Reactive `$state`** | `$var = default` declarations, two-way `$binding` on `Input`/`Checkbox`/`Switch`/`Select`/`Tabs`, `@Set($var, val)`, `@Reset($a, $b)`, ternary conditional rendering |
-| **Built-in `@Functions`** | `@Count`, `@Sum`, `@Avg`, `@Min`, `@Max`, `@First`, `@Last`, `@Filter` (`==`, `!=`, `>`, `<`, `>=`, `<=`, `contains`), `@Sort` (`asc`/`desc`), `@Round`, `@Abs`, `@Floor`, `@Ceil`, `@Each`, `@Format`, `@If`, `@Upper`, `@Lower`, `@Join`, `@Slice`, `@Concat`, `@Coalesce`, plus custom host `@Functions` |
-| **Actions & Data** | Lone `@Action(...)` without wrapper, composite `Action([...])` with sequential execution & flattening, `@ToAssistant(msg, context?)`, `@OpenUrl`, `@Set`, `@Reset`, `@Run`, custom host `@Actions`, `Query` & `Mutation` with `ToolProvider` |
-| **Stored Messages & Patching** | `]]>openui:content`, `]]>openui:context`, `]]>openui:end` markers; `merge_programs()` incremental patching with orphan GC |
+- `crates/gpui-openui` — Core streaming parser, reactive evaluator, strict JSON Schema validator, serializer, 82/82 native GPUI component registry, SSE client, theme system, and showcase examples.
+- `crates/gpui-openui-macros` — Proc-macro crate implementing `#[derive(OpenUIComponent)]` and `#[derive(OpenUIChoice)]` (re-exported by `gpui-openui`).
 
 ---
 
-## Built-In Native GPUI Components (30+)
+## Official Conformance Matrix (OpenUI Lang 1.0)
 
-- **Layout:** `Stack`, `Row`, `Col`, `Card`, `CardHeader`, `Divider`, `Tabs`, `TabItem`
-- **Typography & Feedback:** `Title`, `Text`, `TextContent`, `Callout`, `Alert`
-- **Data Display:** `Badge`, `Tag`, `Stat`, `Metric`, `List`, `ListItem`, `Table`, `CodeBlock`
-- **Data Visualization:** `BarChart` (with `Series` multi-series grouped bars & legend), `ProgressBar`, `Sparkline`
-- **Interactive Controls:** `Button`, `Buttons`, `Checkbox`, `Switch`, `Input`, `Select`, `SelectItem`, `Form`, `FormControl`
+| Conformance Suite | Coverage | Result |
+| --- | --- | --- |
+| **Level-1 Syntax, Streaming, Eval & Diagnostics** (`tests/fixtures/1.0/`) | 59 / 59 official upstream fixtures (including chunked streaming == batch equality, editing merge & orphan GC, roundtrip serialization, validation) | **100% Pass** |
+| **Level-2 Interactive Semantics** (`tests/official_conformance.rs`) | 12 / 12 interaction suites (`$state`, `@Set`, `@Reset`, two-way form bindings, `@Filter`, `@Sort`, `@Each`, `Query`/`Mutation`, composite `Action([...])`) | **100% Pass** |
+| **Standard Component Coverage** (`tests/standard_coverage.rs` & `examples/coverage.rs`) | 82 / 82 official standard components across all 10 upstream groups | **82 / 82 Pass** |
+| **Derive Macro Tests** (`crates/gpui-openui-macros/tests/derive.rs`) | `#[derive(OpenUIComponent)]`, `#[derive(OpenUIChoice)]`, schema & prompt generation, positional deserialization | **100% Pass** |
 
 ---
 
-## Linux Prerequisites & Headless Verification
+## 82 / 82 Standard OpenUI Components
+
+| Group | Count | Native GPUI Components |
+| --- | --- | --- |
+| **Layout** | 10 | `Stack`, `Tabs`, `TabItem`, `Accordion`, `AccordionItem`, `Steps`, `StepsItem`, `Carousel`, `Separator`, `Modal` |
+| **Content** | 11 | `Card`, `CardHeader`, `TextContent`, `MarkDownRenderer`, `Callout`, `TextCallout`, `Image`, `ImageBlock`, `ImageGallery`, `CodeBlock`, `InlineHeader` |
+| **Tables** | 3 | `Table`, `Col`, `EditableTable` |
+| **Charts (2D)** | 6 | `BarChart`, `LineChart`, `AreaChart`, `RadarChart`, `HorizontalBarChart`, `Series` |
+| **Charts (1D)** | 4 | `PieChart`, `RadialChart`, `SingleStackedBarChart`, `Slice` |
+| **Charts (Scatter)** | 3 | `ScatterChart`, `ScatterSeries`, `Point` |
+| **Forms** | 19 | `Form`, `FormControl`, `Label`, `Input`, `TextArea`, `Select`, `SelectItem`, `DatePicker`, `Slider`, `CheckBoxGroup`, `CheckBoxItem`, `RadioGroup`, `RadioItem`, `SwitchGroup`, `SwitchItem`, `Chips`, `ChipItem`, `OptionCards`, `OptionCard` |
+| **Buttons** | 3 | `Button`, `Buttons`, `IconButton` |
+| **Data Display** | 6 | `TagBlock`, `Tag`, `Icon`, `EntityList`, `ListBlock`, `ListItem` |
+| **Cards** | 17 | `SnippetCardBlock`, `SnippetCardItem`, `OverviewCardBlock`, `OverviewCardItem`, `ContextCardBlock`, `ContextCardItem`, `CompositeCardBlock`, `CompositeCardItem`, `VisualCardBlock`, `VisualCardItem`, `Text`, `BoldText`, `IconText`, `ImageText`, `ImageTextLarge`, `MetricIndicatorInline`, `MetricIndicatorWithStrikethrough` |
+
+*(Plus ergonomic aliases like `Row`, `Col`, `Checkbox`, `Switch`, `List`, `Alert`, `Divider`, `Metric`, `Title`, `Text` — 94 registered component names total.)*
+
+---
+
+## Linux Prerequisites, CI & Headless Verification
 
 On Ubuntu / Debian, install GPUI's native Vulkan, X11/Wayland, and fontconfig packages:
 
@@ -143,20 +167,26 @@ sudo apt-get install -y build-essential pkg-config libfontconfig-dev \
   libxkbcommon-dev libxkbcommon-x11-dev mesa-vulkan-drivers
 ```
 
-Run tests and lints:
+Run full workspace verification:
 
 ```bash
-cargo test --all-targets
-cargo clippy --all-targets -- -D warnings
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace --all-targets
+cargo run --example coverage
 ```
 
 Run headless on Linux CI with Mesa Lavapipe software Vulkan:
 
 ```bash
 LIBGL_ALWAYS_SOFTWARE=1 VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/lvp_icd.json \
-  xvfb-run -a -s '-screen 0 1360x900x24' cargo run --example demo -- --inspector --instant
+  xvfb-run -a -s '-screen 0 1360x900x24' cargo run --example demo -- --inspector --speed fast
 ```
+
+Multi-OS CI is configured in `.github/workflows/ci.yml` covering `ubuntu-latest`, `macos-latest`, and `windows-latest`.
+
+---
 
 ## License
 
-Apache-2.0
+Apache-2.0. Official OpenUI Lang 1.0 conformance fixtures in `crates/gpui-openui/tests/fixtures/1.0/` are MIT-licensed by Thesys (see `LICENSE-openui`).

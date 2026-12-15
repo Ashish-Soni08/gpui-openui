@@ -283,7 +283,7 @@ pub const DEMO_PRESETS: &[DemoPreset] = &[
     },
 ];
 
-pub const PRESET_DASHBOARD: &str = r#"root = Stack([headerCard, kpiRow, chartCard, tableCard], "col", "m")
+pub const PRESET_DASHBOARD: &str = r#"root = Stack([headerCard, kpiRow, chartsRow, tableCard], "col", "m")
 $range = "30d"
 rev7 = [42, 48, 51, 46, 59, 64, 68]
 rev30 = [184, 212, 246, 238, 291, 318, 354]
@@ -307,10 +307,14 @@ kpiRev = Stat("Gross Revenue", @Format(@Sum(activeRev) * 1000, "currency"), "+18
 kpiAvg = Stat("Avg / Period", @Format(@Round(@Avg(activeRev), 1) * 1000, "currency"), "p50 steady", "up")
 kpiPeak = Stat("Peak Throughput", @Format(@Max(activeRev), "number") + "k req", "Peak slot", "up")
 kpiMargin = Stat("Gross Margin", @Format(@Round((@Sum(activeRev) - @Sum(activeCost)) / @Sum(activeRev) * 100, 1), "percent"), "GPU utilization 89%", "up")
-chartCard = Card([chartHeader, revChart, sloBar], "default", "col", "m")
-chartHeader = CardHeader("Revenue vs Compute Cost ($K)", "Native GPUI quads computed reactively from @Sum and $range", Badge("120fps GPUI", "accent"))
-revChart = BarChart(labels, [Series("Revenue ($K)", activeRev), Series("Compute ($K)", activeCost)], "grouped", "Reporting Period (" + $range + ")", "USD Thousands", 145)
+chartsRow = Row([chartCard, mixCard], "m")
+chartCard = Card([chartHeader, revChart, sloBar], "default", "col", "s")
+chartHeader = CardHeader("Revenue vs Compute Cost ($K)", "Native GPUI grouped BarChart driven by @Sum and $range", Badge("120fps GPUI", "accent"))
+revChart = BarChart(labels, [Series("Revenue ($K)", activeRev), Series("Compute ($K)", activeCost)], "grouped", "Reporting Period (" + $range + ")", "USD Thousands", 110)
 sloBar = ProgressBar(94, 100, "Quarterly ARR Target Attainment ($1.88M / $2.00M)", "success")
+mixCard = Card([mixHeader, fleetDonut], "default", "col", "s")
+mixHeader = CardHeader("GPU Fleet Revenue Mix", "Native GPUI canvas vector Donut PieChart", Badge("82/82 Std", "info"))
+fleetDonut = PieChart(["us-west-2", "eu-central-1", "us-east-1", "ap-northeast-1"], [256, 192, 160, 96], "donut", "circular")
 tableCard = Card([tableHeader, regionTable], "default", "col", "s")
 tableHeader = CardHeader("Cluster Fleet Breakdown", "Sorted by active GPU revenue contribution")
 regionTable = Table([Col("Region", ["us-west-2", "eu-central-1", "us-east-1", "ap-northeast-1"]), Col("GPUs", [256, 192, 160, 96], "number"), Col("P95 TTFT", ["42 ms", "51 ms", "48 ms", "63 ms"], "number"), Col("Status", ["Healthy", "Healthy", "Degraded", "Healthy"], "badge")])

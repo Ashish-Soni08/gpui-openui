@@ -183,7 +183,7 @@ impl DemoApp {
                     r#"root = Stack([hero, metrics, chartCard, actions], "col", "m")
 $confirmed = false
 hero = Card([CardHeader("Generated View: {escaped}", "Zero-key Demo Streamer · Set THESYS_API_KEY, NEBIUS_API_KEY, or OPENAI_API_KEY for live LLM generation", Badge($confirmed ? "Confirmed" : "Demo Stream", $confirmed ? "success" : "accent"))], "default", "col", "s")
-metrics = Row([Stat("Parse Latency", "0.14 ms", "Incremental AST", "up"), Stat("Components", "28+", "Native GPUI", "up"), Stat("Frame Budget", "8.3 ms", "120fps target", "neutral")], "m")
+metrics = Row([Stat("Parse Latency", "0.14 ms", "Incremental AST", "up"), Stat("Components", "82/82", "Native GPUI", "up"), Stat("Frame Budget", "8.3 ms", "120fps target", "neutral")], "m")
 chartCard = Card([CardHeader("Streaming Throughput Comparison", "Tokens parsed per millisecond across payload sizes"), BarChart(["100 tok", "250 tok", "500 tok", "1k tok"], [Series("gpui-openui (rs)", [92, 95, 97, 98])], "grouped", "Stream Size", "Efficiency %", 150)], "default", "col", "m")
 actions = Buttons([Button("Confirm Layout", Action([@Set($confirmed, true), @ToAssistant("Confirmed generated view for: {escaped}")]), "primary"), Button("Reset", @Reset($confirmed), "secondary")], "row")
 "#
@@ -291,12 +291,13 @@ actions = Buttons([Button("Confirm Layout", Action([@Set($confirmed, true), @ToA
     fn render_inspector(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let t = self.theme();
         let r = self.renderer.read(cx);
-        let meta = r.meta();
         let eval = r.eval_result();
         let source = r.source();
         let state = r.state();
         let actions = r.action_log();
-        let parse_ms = (r.total_parse_eval_us() as f64) / 1000.0;
+        let parse_us = r.parse_time_us();
+        let eval_us = r.eval_time_us();
+        let tps = r.throughput_chunks_per_sec();
         let is_streaming = r.is_streaming();
         let tokens = r.token_count();
 
@@ -509,7 +510,7 @@ actions = Buttons([Button("Confirm Layout", Action([@Set($confirmed, true), @ToA
                             .text_size(px(13.5))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(t.text_primary)
-                            .child("Streaming Inspector"),
+                            .child("Perf HUD · Streaming Inspector"),
                     )
                     .child(
                         div()
@@ -536,8 +537,8 @@ actions = Buttons([Button("Confirm Layout", Action([@Set($confirmed, true), @ToA
                     .flex()
                     .flex_row()
                     .gap(px(8.0))
-                    .child(metric_cell("Parse + Eval", format!("{parse_ms:.2} ms")))
-                    .child(metric_cell("Statements", meta.statement_count.to_string())),
+                    .child(metric_cell("Parse", format!("{parse_us} µs")))
+                    .child(metric_cell("Eval", format!("{eval_us} µs"))),
             )
             .child(
                 div()
@@ -545,7 +546,10 @@ actions = Buttons([Button("Confirm Layout", Action([@Set($confirmed, true), @ToA
                     .flex_row()
                     .gap(px(8.0))
                     .child(metric_cell("Components", eval.component_count.to_string()))
-                    .child(metric_cell("Chunks", tokens.to_string())),
+                    .child(metric_cell(
+                        "Throughput",
+                        format!("{tps:.0} ch/s ({tokens})"),
+                    )),
             )
             .child(
                 div()

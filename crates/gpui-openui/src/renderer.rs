@@ -42,6 +42,8 @@ pub struct OpenUIRenderer {
     theme: Theme,
     eval: EvalResult,
     last_eval_us: u64,
+    stream_started_at: Option<Instant>,
+    stream_elapsed_secs: f64,
     is_streaming: bool,
     token_count: usize,
     action_log: Vec<ActionEvent>,
@@ -100,6 +102,8 @@ impl OpenUIRenderer {
             theme,
             eval: EvalResult::default(),
             last_eval_us: 0,
+            stream_started_at: None,
+            stream_elapsed_secs: 0.0,
             is_streaming: false,
             token_count: 0,
             action_log: Vec::new(),
@@ -143,8 +147,14 @@ impl OpenUIRenderer {
 
     /// Push a streaming chunk (1 token, partial line, or multiple lines) and re-render immediately.
     pub fn push_chunk(&mut self, chunk: &str, cx: &mut Context<Self>) {
+        if self.stream_started_at.is_none() {
+            self.stream_started_at = Some(Instant::now());
+        }
         self.is_streaming = true;
         self.token_count += 1;
+        if let Some(t0) = self.stream_started_at {
+            self.stream_elapsed_secs = t0.elapsed().as_secs_f64().max(0.001);
+        }
         self.parser.push(chunk);
         self.reevaluate();
         cx.notify();
@@ -172,6 +182,9 @@ impl OpenUIRenderer {
     /// Mark the active stream finished and perform a final evaluation pass.
     pub fn finish_stream(&mut self, cx: &mut Context<Self>) {
         self.is_streaming = false;
+        if let Some(t0) = self.stream_started_at {
+            self.stream_elapsed_secs = t0.elapsed().as_secs_f64().max(0.001);
+        }
         self.parser.finish();
         self.reevaluate();
         cx.notify();
@@ -183,6 +196,8 @@ impl OpenUIRenderer {
         self.store.clear();
         self.eval = EvalResult::default();
         self.last_eval_us = 0;
+        self.stream_started_at = None;
+        self.stream_elapsed_secs = 0.0;
         self.is_streaming = false;
         self.token_count = 0;
         self.action_log.clear();
@@ -223,8 +238,24 @@ impl OpenUIRenderer {
         self.token_count
     }
 
+    pub fn parse_time_us(&self) -> u64 {
+        self.parser.result().meta.parse_time_us
+    }
+
+    pub fn eval_time_us(&self) -> u64 {
+        self.last_eval_us
+    }
+
     pub fn total_parse_eval_us(&self) -> u64 {
         self.parser.result().meta.parse_time_us + self.last_eval_us
+    }
+
+    pub fn throughput_chunks_per_sec(&self) -> f64 {
+        if self.token_count == 0 {
+            0.0
+        } else {
+            self.token_count as f64 / self.stream_elapsed_secs.max(0.001)
+        }
     }
 
     fn reevaluate(&mut self) {

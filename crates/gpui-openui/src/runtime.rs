@@ -4,8 +4,13 @@ use std::sync::Arc;
 use indexmap::IndexMap;
 
 use crate::ast::{BinaryOp, ErrorCode, Expr, ParseError, Program, UnaryOp};
-use crate::functions::{compare_values, is_builtin_action, values_equal};
+use crate::functions::{compare_values, is_builtin_action, is_core_builtin_function, values_equal};
+use crate::parser::{analyze_references_for_entry, collect_referenced_state_vars};
 use crate::registry::ComponentRegistry;
+use crate::validation::{
+    LibrarySchema, has_inline_reserved, is_literal_expr, schema_error, schema_expects_component,
+    statement_has_unresolved_root, value_matches_schema,
+};
 use crate::value::{
     ActionEvent, ActionPlan, ActionStep, ElementNode, StateBinding, Value, ValueSnapshot,
 };
@@ -47,10 +52,12 @@ pub struct StateStore {
     values: IndexMap<String, Value>,
     /// Keys explicitly modified by user interaction or `@Set`, preserved across streaming re-parses.
     user_modified: HashSet<String>,
-    /// Form field values grouped by form name (or `"__page__"` for top-level inputs).
-    form_values: IndexMap<String, IndexMap<String, Value>>,
+    /// Form field values grouped by form name (or `"__page__"` for top-level inputs), storing `(value, componentType)`.
+    form_values: IndexMap<String, IndexMap<String, (Value, String)>>,
     /// Cached `Query` outputs keyed by statement id.
     query_cache: HashMap<String, Value>,
+    /// Last evaluated args snapshot for each `Query` so Queries only re-run when their args change.
+    query_last_args: HashMap<String, IndexMap<String, Value>>,
     /// Mutation status snapshots keyed by statement id.
     mutation_status: HashMap<String, Value>,
 }
@@ -64,6 +71,9 @@ impl StateStore {
     /// While streaming, partial `$var` declarations converge to their final default until
     /// explicitly modified by the user via `set()`.
     pub fn sync_defaults(&mut self, declared: IndexMap<String, Value>) {
+        self.defaults.retain(|k, _| declared.contains_key(k));
+        self.values
+            .retain(|k, _| declared.contains_key(k) || self.user_modified.contains(k));
         for (k, default_val) in declared {
             self.defaults.insert(k.clone(), default_val.clone());
             if !self.user_modified.contains(&k) {
@@ -105,23 +115,56 @@ impl StateStore {
         self.user_modified.clear();
         self.form_values.clear();
         self.query_cache.clear();
+        self.query_last_args.clear();
         self.mutation_status.clear();
     }
 
     pub fn set_form_field(&mut self, form: Option<&str>, field: &str, value: Value) {
+        self.set_form_field_typed(form, field, value, "input");
+    }
+
+    pub fn set_form_field_typed(
+        &mut self,
+        form: Option<&str>,
+        field: &str,
+        value: Value,
+        component_type: &str,
+    ) {
         let form_key = form.unwrap_or("__page__").to_string();
         self.form_values
             .entry(form_key)
             .or_default()
-            .insert(field.to_string(), value);
+            .insert(field.to_string(), (value, component_type.to_string()));
     }
 
+    /// Form state snapshot matching OpenUI Lang 1.0 `ActionEvent.formState`:
+    /// - Reactive `$vars` appear as `"$var": value`
+    /// - Scoped form fields appear under `formName: { fieldName: { value, componentType } }`
+    /// - Page-level unbound fields appear at top-level `fieldName: { value, componentType }`
     pub fn form_snapshot(&self, form: Option<&str>) -> IndexMap<String, Value> {
-        let mut out = self.values.clone();
-        let form_key = form.unwrap_or("__page__");
-        if let Some(fields) = self.form_values.get(form_key) {
-            for (k, v) in fields {
-                out.insert(k.clone(), v.clone());
+        let mut out = IndexMap::new();
+        for (k, v) in &self.values {
+            out.insert(format!("${k}"), v.clone());
+        }
+        if let Some(form_name) = form {
+            if let Some(fields) = self.form_values.get(form_name)
+                && !fields.is_empty()
+            {
+                let mut scoped = IndexMap::new();
+                for (field, (val, ctype)) in fields {
+                    let mut entry = IndexMap::new();
+                    entry.insert("value".into(), val.clone());
+                    entry.insert("componentType".into(), Value::String(ctype.clone()));
+                    scoped.insert(field.clone(), Value::Object(entry));
+                }
+                out.insert(form_name.to_string(), Value::Object(scoped));
+            }
+        } else if let Some(fields) = self.form_values.get("__page__") {
+            for (field, (val, ctype)) in fields {
+                let mut entry = IndexMap::new();
+                entry.insert("value".into(), val.clone());
+                entry.insert("componentType".into(), Value::String(ctype.clone()));
+                out.insert(field.clone(), Value::Object(entry));
             }
         }
         out
@@ -175,103 +218,147 @@ pub struct EvalResult {
     pub root: Option<ElementNode>,
     pub entry_statement: Option<String>,
     pub errors: Vec<ParseError>,
+    pub unresolved: Vec<String>,
+    pub orphaned: Vec<String>,
     pub component_count: usize,
 }
 
-/// Evaluate a parsed `Program` into an `ElementNode` tree ready for native GPUI rendering.
+/// Evaluate a parsed `Program` permissively against `ComponentRegistry` (for native GPUI rendering).
 pub fn evaluate_program(
     program: &Program,
     registry: &ComponentRegistry,
     store: &mut StateStore,
     tools: &ToolProvider,
 ) -> EvalResult {
-    // 1. Evaluate declared `$state` defaults first (only initializing unset keys).
+    evaluate_internal(program, registry, None, store, tools, true)
+}
+
+/// Evaluate a parsed `Program` with strict OpenUI Lang 1.0 JSON Schema validation (for official
+/// conformance testing and strict host validation).
+pub fn evaluate_program_with_schema(
+    program: &Program,
+    registry: &ComponentRegistry,
+    schema: &LibrarySchema,
+    store: &mut StateStore,
+    tools: &ToolProvider,
+    run_queries: bool,
+) -> EvalResult {
+    evaluate_internal(program, registry, Some(schema), store, tools, run_queries)
+}
+
+fn evaluate_internal(
+    program: &Program,
+    registry: &ComponentRegistry,
+    strict_schema: Option<&LibrarySchema>,
+    store: &mut StateStore,
+    tools: &ToolProvider,
+    run_queries: bool,
+) -> EvalResult {
+    // 1. Evaluate declared `$state` defaults + auto-declare referenced `$vars` as `null`.
     let mut declared_defaults = IndexMap::new();
     {
         let mut ctx = EvalCtx {
             program,
             registry,
+            strict_schema,
             store,
             visiting: HashSet::new(),
             loop_scope: HashMap::new(),
             errors: Vec::new(),
+            cycle_refs: Vec::new(),
+            current_stmt: None,
         };
         for (name, expr) in &program.state_declarations {
             let val = ctx.eval_expr(expr, false);
             declared_defaults.insert(name.clone(), val);
         }
+        for referenced in collect_referenced_state_vars(program) {
+            declared_defaults.entry(referenced).or_insert(Value::Null);
+        }
     }
     store.sync_defaults(declared_defaults);
 
-    // 2. Execute registered `Query` tools synchronously if a tool handler is registered.
-    let mut fresh_queries: Vec<(String, Value)> = Vec::new();
-    {
-        let mut ctx = EvalCtx {
-            program,
-            registry,
-            store,
-            visiting: HashSet::new(),
-            loop_scope: HashMap::new(),
-            errors: Vec::new(),
-        };
-        for (id, q) in &program.queries {
-            if let Value::String(tool_name) = ctx.eval_expr(&q.tool_name, false) {
-                let args_val = ctx.eval_expr(&q.args, false);
-                let args_map = match args_val {
-                    Value::Object(m) => m,
-                    _ => IndexMap::new(),
-                };
-                if let Some(Ok(res)) = tools.call(&tool_name, &args_map) {
-                    fresh_queries.push((id.clone(), res));
+    // 2. Execute registered `Query` tools when `run_queries` is enabled and args changed (or first run).
+    if run_queries {
+        let mut fresh_queries: Vec<(String, IndexMap<String, Value>, Value)> = Vec::new();
+        {
+            let mut ctx = EvalCtx {
+                program,
+                registry,
+                strict_schema,
+                store,
+                visiting: HashSet::new(),
+                loop_scope: HashMap::new(),
+                errors: Vec::new(),
+                cycle_refs: Vec::new(),
+                current_stmt: None,
+            };
+            for (id, q) in &program.queries {
+                if let Value::String(tool_name) = ctx.eval_expr(&q.tool_name, false) {
+                    let args_val = ctx.eval_expr(&q.args, false);
+                    let args_map = match args_val {
+                        Value::Object(m) => m,
+                        _ => IndexMap::new(),
+                    };
+                    let needs_run = store.query_last_args.get(id) != Some(&args_map);
+                    if needs_run && let Some(Ok(res)) = tools.call(&tool_name, &args_map) {
+                        fresh_queries.push((id.clone(), args_map, res));
+                    }
                 }
             }
         }
-    }
-    for (id, val) in fresh_queries {
-        store.set_query_result(&id, val);
+        for (id, args_map, val) in fresh_queries {
+            store.query_last_args.insert(id.clone(), args_map);
+            store.set_query_result(&id, val);
+        }
     }
 
-    // 3. Resolve entry point per OpenUI Lang 1.0 Entry Statement rules:
-    //    - Primary: statement named `root`.
-    //    - Fallback: first statement that calls the library's root component (with `no-root` warning).
+    // 3. Resolve entry point per OpenUI Lang 1.0 Entry Statement rules.
     let mut errors = Vec::new();
+    let root_comp = strict_schema
+        .map(|s| s.root.as_str())
+        .unwrap_or_else(|| registry.root_component());
+
     let entry_id = if program.statements.contains_key("root") {
         Some("root".to_string())
     } else {
-        let root_comp = registry.root_component();
         let fallback = program.order.iter().find(|id| {
             program.statements.get(*id).is_some_and(
                 |s| matches!(&s.expr, Expr::ComponentCall { name, .. } if name == root_comp),
             )
         });
         if let Some(found) = fallback {
-            errors.push(ParseError {
-                code: ErrorCode::NoRoot,
-                message: format!(
+            errors.push(ParseError::simple(
+                ErrorCode::NoRoot,
+                format!(
                     "Missing `root` statement; falling back to first `{root_comp}` statement `{found}`"
                 ),
-                statement_id: Some(found.clone()),
-                line: program.statements.get(found).map(|s| s.line),
-            });
+                Some(found.clone()),
+                program.statements.get(found).map(|s| s.line),
+            ));
             Some(found.clone())
         } else {
             if !program.statements.is_empty() {
-                errors.push(ParseError {
-                    code: ErrorCode::NoRoot,
-                    message: "No `root` statement found".into(),
-                    statement_id: None,
-                    line: None,
-                });
+                errors.push(ParseError::simple(
+                    ErrorCode::NoRoot,
+                    "No `root` statement found",
+                    None,
+                    None,
+                ));
             }
             None
         }
     };
+
+    let (mut unresolved, orphaned) = analyze_references_for_entry(program, entry_id.as_deref());
 
     let Some(entry) = entry_id else {
         return EvalResult {
             root: None,
             entry_statement: None,
             errors,
+            unresolved,
+            orphaned,
             component_count: 0,
         };
     };
@@ -279,23 +366,47 @@ pub fn evaluate_program(
     let mut ctx = EvalCtx {
         program,
         registry,
+        strict_schema,
         store,
         visiting: HashSet::new(),
         loop_scope: HashMap::new(),
         errors,
+        cycle_refs: Vec::new(),
+        current_stmt: Some(entry.clone()),
     };
 
     let val = ctx.eval_statement(&entry);
+    for cyc in ctx.cycle_refs {
+        if !unresolved.contains(&cyc) {
+            unresolved.push(cyc);
+        }
+    }
+
     let root = match val {
         Value::Element(el) => Some(el),
-        Value::Null => None,
+        Value::Null => {
+            if entry == "root" && statement_has_unresolved_root(program) {
+                ctx.errors.push(ParseError::simple(
+                    ErrorCode::NoRoot,
+                    "Entry statement `root` references an unresolved identifier",
+                    Some("root".into()),
+                    program.statements.get("root").map(|s| s.line),
+                ));
+            }
+            None
+        }
         _ => {
-            ctx.errors.push(ParseError {
-                code: ErrorCode::RootNotComponent,
-                message: format!("Entry statement `{entry}` did not evaluate to a component"),
-                statement_id: Some(entry.clone()),
-                line: program.statements.get(&entry).map(|s| s.line),
-            });
+            let code = if strict_schema.is_some() {
+                ErrorCode::NoRoot
+            } else {
+                ErrorCode::RootNotComponent
+            };
+            ctx.errors.push(ParseError::simple(
+                code,
+                format!("Entry statement `{entry}` did not evaluate to a component"),
+                Some(entry.clone()),
+                program.statements.get(&entry).map(|s| s.line),
+            ));
             None
         }
     };
@@ -306,12 +417,14 @@ pub fn evaluate_program(
         root,
         entry_statement: Some(entry),
         errors: ctx.errors,
+        unresolved,
+        orphaned,
         component_count,
     }
 }
 
-/// Execute an `ActionPlan` sequentially against the `StateStore` and `ToolProvider`,
-/// returning all emitted host `ActionEvent`s.
+/// Execute an `ActionPlan` sequentially against `StateStore` and `ToolProvider`,
+/// returning all emitted `ActionEvent`s.
 pub fn execute_action_plan(
     plan: &ActionPlan,
     trigger_label: &str,
@@ -393,7 +506,7 @@ pub fn execute_action_plan(
                                 statement_id,
                                 "error",
                                 Value::Null,
-                                Some(err.clone()),
+                                Some(err),
                             );
                             failed = true;
                         }
@@ -411,10 +524,10 @@ pub fn execute_action_plan(
                     let (tool_name, args_map) =
                         eval_tool_call(&q.tool_name, &q.args, program, registry, store);
                     if let Some(Ok(data)) = tools.call(&tool_name, &args_map) {
+                        store.query_last_args.insert(statement_id.clone(), args_map);
                         store.set_query_result(statement_id, data);
                     }
                 }
-                // Per OpenUI Lang 1.0 spec: a failed mutation stops remaining steps in the plan.
                 if failed {
                     break;
                 }
@@ -443,7 +556,7 @@ pub fn execute_action_plan(
                 params.insert("url".into(), Value::String(url.clone()));
                 events.push(ActionEvent {
                     kind: "open_url".into(),
-                    message: format!("Open {url}"),
+                    message: String::new(),
                     params,
                     form_state: store.form_snapshot(form_name),
                     form_name: form_name.map(str::to_string),
@@ -462,7 +575,7 @@ pub fn execute_action_plan(
                 }
                 events.push(ActionEvent {
                     kind: name.clone(),
-                    message: format!("@{name}({trigger_label})"),
+                    message: String::new(),
                     params: out_params,
                     form_state: store.form_snapshot(form_name),
                     form_name: form_name.map(str::to_string),
@@ -484,10 +597,13 @@ fn eval_tool_call(
     let mut ctx = EvalCtx {
         program,
         registry,
+        strict_schema: None,
         store,
         visiting: HashSet::new(),
         loop_scope: HashMap::new(),
         errors: Vec::new(),
+        cycle_refs: Vec::new(),
+        current_stmt: None,
     };
     let tool_name = ctx.eval_expr(tool_expr, false).to_display_string();
     let args_map = match ctx.eval_expr(args_expr, false) {
@@ -500,10 +616,13 @@ fn eval_tool_call(
 struct EvalCtx<'a> {
     program: &'a Program,
     registry: &'a ComponentRegistry,
+    strict_schema: Option<&'a LibrarySchema>,
     store: &'a StateStore,
     visiting: HashSet<String>,
     loop_scope: HashMap<String, Value>,
     errors: Vec<ParseError>,
+    cycle_refs: Vec<String>,
+    current_stmt: Option<String>,
 }
 
 impl<'a> EvalCtx<'a> {
@@ -526,16 +645,24 @@ impl<'a> EvalCtx<'a> {
         };
 
         if !self.visiting.insert(id.to_string()) {
-            self.errors.push(ParseError {
-                code: ErrorCode::CycleDetected,
-                message: format!("Reference cycle detected involving `{id}`"),
-                statement_id: Some(id.to_string()),
-                line: Some(stmt.line),
-            });
+            // Per evaluation/003-ref-cycle: in strict mode record cycle target in `unresolved`;
+            // in permissive mode also report `CycleDetected`.
+            self.cycle_refs.push(id.to_string());
+            if self.strict_schema.is_none() {
+                self.errors.push(ParseError::simple(
+                    ErrorCode::CycleDetected,
+                    format!("Reference cycle detected involving `{id}`"),
+                    Some(id.to_string()),
+                    Some(stmt.line),
+                ));
+            }
             return Value::Null;
         }
 
+        let prev_stmt = self.current_stmt.replace(id.to_string());
         let mut val = self.eval_expr(&stmt.expr, false);
+        self.current_stmt = prev_stmt;
+
         if let Value::Element(ref mut el) = val {
             el.id = Some(id.to_string());
             el.partial = el.partial || stmt.incomplete;
@@ -566,6 +693,13 @@ impl<'a> EvalCtx<'a> {
                 Value::Object(map)
             }
             Expr::StateRef(name) => {
+                let full_key = format!("${name}");
+                // Support `$items = Query(...)` per `evaluation/012-kind-query-dollar-name`.
+                if self.program.queries.contains_key(&full_key)
+                    || self.program.mutations.contains_key(&full_key)
+                {
+                    return self.eval_statement(&full_key);
+                }
                 let current = self.store.get(name).cloned().unwrap_or(Value::Null);
                 if as_reactive_binding {
                     Value::StateBinding(StateBinding {
@@ -590,14 +724,16 @@ impl<'a> EvalCtx<'a> {
                 let base = self.eval_expr(object, false);
                 eval_member(&base, field)
             }
+            Expr::Index { object, index } => {
+                let base = self.eval_expr(object, false);
+                let idx = self.eval_expr(index, false);
+                eval_index(&base, &idx)
+            }
             Expr::Unary { op, operand } => {
                 let val = self.eval_expr(operand, false);
                 match op {
                     UnaryOp::Not => Value::Bool(!val.is_truthy()),
-                    UnaryOp::Neg => val
-                        .as_f64()
-                        .map(|n| Value::Number(-n))
-                        .unwrap_or(Value::Null),
+                    UnaryOp::Neg => Value::Number(-coerce_number(&val)),
                 }
             }
             Expr::Binary { op, left, right } => self.eval_binary(*op, left, right),
@@ -619,7 +755,6 @@ impl<'a> EvalCtx<'a> {
     }
 
     fn eval_binary(&mut self, op: BinaryOp, left: &Expr, right: &Expr) -> Value {
-        // Short-circuit logical operators.
         if op == BinaryOp::And {
             let l = self.eval_expr(left, false);
             return if !l.is_truthy() {
@@ -648,32 +783,28 @@ impl<'a> EvalCtx<'a> {
                         l.to_display_string(),
                         r.to_display_string()
                     ))
-                } else if let (Some(a), Some(b)) = (l.as_f64(), r.as_f64()) {
-                    Value::Number(a + b)
                 } else {
-                    Value::String(format!(
-                        "{}{}",
-                        l.to_display_string(),
-                        r.to_display_string()
-                    ))
+                    Value::Number(coerce_number(&l) + coerce_number(&r))
                 }
             }
-            BinaryOp::Sub => match (l.as_f64(), r.as_f64()) {
-                (Some(a), Some(b)) => Value::Number(a - b),
-                _ => Value::Null,
-            },
-            BinaryOp::Mul => match (l.as_f64(), r.as_f64()) {
-                (Some(a), Some(b)) => Value::Number(a * b),
-                _ => Value::Null,
-            },
-            BinaryOp::Div => match (l.as_f64(), r.as_f64()) {
-                (Some(a), Some(b)) if b != 0.0 => Value::Number(a / b),
-                _ => Value::Null,
-            },
-            BinaryOp::Mod => match (l.as_f64(), r.as_f64()) {
-                (Some(a), Some(b)) if b != 0.0 => Value::Number(a % b),
-                _ => Value::Null,
-            },
+            BinaryOp::Sub => Value::Number(coerce_number(&l) - coerce_number(&r)),
+            BinaryOp::Mul => Value::Number(coerce_number(&l) * coerce_number(&r)),
+            BinaryOp::Div => {
+                let denom = coerce_number(&r);
+                if denom == 0.0 {
+                    Value::Number(0.0)
+                } else {
+                    Value::Number(coerce_number(&l) / denom)
+                }
+            }
+            BinaryOp::Mod => {
+                let denom = coerce_number(&r);
+                if denom == 0.0 {
+                    Value::Number(0.0)
+                } else {
+                    Value::Number(coerce_number(&l) % denom)
+                }
+            }
             BinaryOp::Eq => Value::Bool(values_equal(&l, &r)),
             BinaryOp::Neq => Value::Bool(!values_equal(&l, &r)),
             BinaryOp::Lt => Value::Bool(compare_values(&l, &r).is_lt()),
@@ -685,7 +816,12 @@ impl<'a> EvalCtx<'a> {
     }
 
     fn eval_component_call(&mut self, name: &str, args: &[Expr]) -> Value {
-        // Special `Action([...])` wrapper flattens nested actions into a single `ActionPlan`.
+        // Inline Query / Mutation inside an expression evaluates to `null` (`evaluation/001`).
+        if name == "Query" || name == "Mutation" {
+            return Value::Null;
+        }
+
+        // `Action([...])` wrapper flattens nested actions into a single `ActionPlan`.
         if name == "Action" {
             let mut steps = Vec::new();
             if let Some(Expr::Array(items)) = args.first() {
@@ -704,6 +840,11 @@ impl<'a> EvalCtx<'a> {
                 }
             }
             return Value::Action(ActionPlan { steps });
+        }
+
+        // Strict OpenUI Lang 1.0 schema validation mode (`tests/official_conformance.rs`).
+        if let Some(lib) = self.strict_schema {
+            return self.eval_component_strict(name, args, lib);
         }
 
         let schema = self.registry.schema(name);
@@ -727,7 +868,6 @@ impl<'a> EvalCtx<'a> {
             }
         }
 
-        // Fill remaining defaults from schema.
         if let Some(s) = schema {
             for ps in s.props.iter().skip(args.len()) {
                 if let Some(default_val) = &ps.default {
@@ -745,8 +885,225 @@ impl<'a> EvalCtx<'a> {
         })
     }
 
+    fn eval_component_strict(
+        &mut self,
+        name: &str,
+        args: &[Expr],
+        lib: &'a LibrarySchema,
+    ) -> Value {
+        let stmt_id = self.current_stmt.clone();
+        if !lib.has_component(name) {
+            self.errors.push(schema_error(
+                ErrorCode::UnknownComponent,
+                format!("Unknown component `{name}`"),
+                stmt_id,
+                Some(name),
+                None,
+            ));
+            return Value::Null;
+        }
+
+        let prop_entries = lib.component_prop_entries(name);
+        if args.len() > prop_entries.len() {
+            self.errors.push(schema_error(
+                ErrorCode::ExcessArgs,
+                format!(
+                    "`{name}` accepts at most {} arguments, got {}",
+                    prop_entries.len(),
+                    args.len()
+                ),
+                stmt_id.clone(),
+                Some(name),
+                None,
+            ));
+        }
+
+        let mut props = IndexMap::new();
+        let mut raw_args = Vec::new();
+        let mut dropped = false;
+
+        for (idx, (prop_name, prop_schema, required)) in prop_entries.iter().enumerate() {
+            let Some(arg_expr) = args.get(idx) else {
+                if *required {
+                    self.errors.push(schema_error(
+                        ErrorCode::MissingRequired,
+                        format!("Missing required prop `{prop_name}` on `{name}`"),
+                        stmt_id.clone(),
+                        Some(name),
+                        Some(format!("/{prop_name}")),
+                    ));
+                    dropped = true;
+                }
+                continue;
+            };
+
+            let is_bindable = lib.is_bindable(name, prop_name);
+
+            // Handle array props with element-level validation (`errors/010`, `012`, `013`).
+            if prop_schema.get("type").and_then(serde_json::Value::as_str) == Some("array") {
+                if matches!(arg_expr, Expr::Null) {
+                    if *required {
+                        self.errors.push(schema_error(
+                            ErrorCode::NullRequired,
+                            format!("Required prop `{prop_name}` on `{name}` is null"),
+                            stmt_id.clone(),
+                            Some(name),
+                            Some(format!("/{prop_name}")),
+                        ));
+                        dropped = true;
+                    }
+                    continue;
+                }
+
+                let item_schema = prop_schema.get("items");
+                let expects_comp_items =
+                    item_schema.is_some_and(|is| schema_expects_component(is, lib));
+
+                if let Expr::Array(item_exprs) = arg_expr {
+                    let mut kept = Vec::new();
+                    for item_expr in item_exprs {
+                        // Detect inline Query/Mutation inside component array (`errors/010`).
+                        if expects_comp_items && has_inline_reserved(item_expr) {
+                            self.errors.push(schema_error(
+                                ErrorCode::InlineReserved,
+                                "Query/Mutation cannot appear inline inside a component array",
+                                stmt_id.clone(),
+                                Some(name),
+                                Some(format!("/{prop_name}")),
+                            ));
+                            continue;
+                        }
+                        // Preserve explicit `null` literal elements (`errors/012`), drop unresolved refs & failed nodes.
+                        if matches!(item_expr, Expr::Null) {
+                            kept.push(Value::Null);
+                            continue;
+                        }
+                        let is_unresolved_ref = matches!(item_expr, Expr::Ref(r) if !self.loop_scope.contains_key(r) && !self.program.statements.contains_key(r));
+                        if is_unresolved_ref {
+                            continue;
+                        }
+                        let evaluated = self.eval_expr(item_expr, false);
+                        if evaluated.is_null() {
+                            // Dropped invalid child statement or cycle — omit from component slot array.
+                            if !expects_comp_items {
+                                kept.push(Value::Null);
+                            }
+                            continue;
+                        }
+                        if expects_comp_items
+                            && let Some(is) = item_schema
+                            && !value_matches_schema(&evaluated, is, lib)
+                        {
+                            self.errors.push(schema_error(
+                                ErrorCode::TypeMismatch,
+                                format!("Invalid element in `{name}.{prop_name}`"),
+                                stmt_id.clone(),
+                                Some(name),
+                                Some(format!("/{prop_name}")),
+                            ));
+                            continue;
+                        }
+                        kept.push(evaluated);
+                    }
+                    let arr_val = Value::Array(kept);
+                    raw_args.push(arr_val.clone());
+                    props.insert(prop_name.clone(), arr_val);
+                    continue;
+                }
+
+                // Non-literal array expression (e.g. reference, `@Filter(...)`, or bare element like `Card("T", Text("a"))`).
+                let evaluated = self.eval_expr(arg_expr, false);
+                if matches!(evaluated, Value::Array(_)) {
+                    raw_args.push(evaluated.clone());
+                    props.insert(prop_name.clone(), evaluated);
+                } else if evaluated.is_null() {
+                    if *required {
+                        self.errors.push(schema_error(
+                            ErrorCode::NullRequired,
+                            format!("Required prop `{prop_name}` on `{name}` evaluated to null"),
+                            stmt_id.clone(),
+                            Some(name),
+                            Some(format!("/{prop_name}")),
+                        ));
+                        dropped = true;
+                    }
+                } else {
+                    self.errors.push(schema_error(
+                        ErrorCode::TypeMismatch,
+                        format!("Expected array for `{name}.{prop_name}`"),
+                        stmt_id.clone(),
+                        Some(name),
+                        Some(format!("/{prop_name}")),
+                    ));
+                    if *required {
+                        dropped = true;
+                    }
+                }
+                continue;
+            }
+
+            // Scalar / component / action prop.
+            if matches!(arg_expr, Expr::Null) {
+                if *required {
+                    self.errors.push(schema_error(
+                        ErrorCode::NullRequired,
+                        format!("Required prop `{prop_name}` on `{name}` is null"),
+                        stmt_id.clone(),
+                        Some(name),
+                        Some(format!("/{prop_name}")),
+                    ));
+                    dropped = true;
+                }
+                continue;
+            }
+
+            let evaluated = self.eval_expr(arg_expr, is_bindable);
+            raw_args.push(evaluated.clone());
+
+            if evaluated.is_null() {
+                if *required {
+                    dropped = true;
+                }
+                continue;
+            }
+
+            // Per `actions/011-action-list-is-data`: a plain list of actions passed into an action slot
+            // is kept as plain data without error.
+            let is_action_list_data = matches!(&evaluated, Value::Array(items) if !items.is_empty() && items.iter().all(|v| matches!(v, Value::Action(_))))
+                && prop_schema.get("$ref").and_then(serde_json::Value::as_str)
+                    == Some("#/$defs/ActionExpression");
+
+            if !is_action_list_data && !value_matches_schema(&evaluated, prop_schema, lib) {
+                self.errors.push(schema_error(
+                    ErrorCode::TypeMismatch,
+                    format!("Type mismatch on `{name}.{prop_name}`"),
+                    stmt_id.clone(),
+                    Some(name),
+                    Some(format!("/{prop_name}")),
+                ));
+                if *required {
+                    dropped = true;
+                }
+                continue;
+            }
+
+            props.insert(prop_name.clone(), evaluated);
+        }
+
+        if dropped {
+            return Value::Null;
+        }
+
+        Value::Element(ElementNode {
+            component: name.to_string(),
+            id: None,
+            props,
+            raw_args,
+            partial: false,
+        })
+    }
+
     fn eval_at_call(&mut self, name: &str, args: &[Expr]) -> Value {
-        // 1. `@Each(array, "varName", template)` lazy loop evaluation.
         if name == "Each" {
             if args.len() < 3 {
                 return Value::Array(Vec::new());
@@ -773,30 +1130,158 @@ impl<'a> EvalCtx<'a> {
             return Value::Array(results);
         }
 
-        // 2. Built-in actions (can be used standalone or inside `Action([...])`).
         if is_builtin_action(name) {
             return self.eval_builtin_action(name, args);
         }
 
-        // 3. Built-in or custom `@Function`.
+        // Strict schema mode: validate custom function args per `errors/014-function-literal-args`
+        // & `evaluation/011-function-null-required-arg`.
+        if let Some(lib) = self.strict_schema {
+            if is_core_builtin_function(name) {
+                let eval_args: Vec<Value> = args.iter().map(|a| self.eval_expr(a, false)).collect();
+                return self
+                    .registry
+                    .functions()
+                    .call(name, &eval_args)
+                    .and_then(Result::ok)
+                    .unwrap_or(Value::Null);
+            }
+
+            if let Some(param_entries) = lib.function_param_entries(name) {
+                let stmt_id = self.current_stmt.clone();
+                if args.len() > param_entries.len() {
+                    self.errors.push(schema_error(
+                        ErrorCode::ExcessArgs,
+                        format!("@{name} received excess arguments"),
+                        stmt_id.clone(),
+                        None,
+                        None,
+                    ));
+                }
+
+                let mut eval_args = Vec::new();
+                for (idx, (_pname, pschema, required)) in param_entries.iter().enumerate() {
+                    let Some(arg_expr) = args.get(idx) else {
+                        if *required {
+                            self.errors.push(schema_error(
+                                ErrorCode::MissingRequired,
+                                format!("@{name} missing required argument"),
+                                stmt_id.clone(),
+                                None,
+                                None,
+                            ));
+                            return Value::Null;
+                        }
+                        eval_args.push(Value::Null);
+                        continue;
+                    };
+                    let val = self.eval_expr(arg_expr, false);
+                    if val.is_null() {
+                        if *required {
+                            if matches!(arg_expr, Expr::Null) {
+                                self.errors.push(schema_error(
+                                    ErrorCode::NullRequired,
+                                    format!("@{name} required argument is null"),
+                                    stmt_id.clone(),
+                                    None,
+                                    None,
+                                ));
+                            }
+                            // Unset `$var` or unresolved ref at runtime -> `null` with no error (`evaluation/011`).
+                            return Value::Null;
+                        }
+                        eval_args.push(Value::Null);
+                        continue;
+                    }
+                    if !value_matches_schema(&val, pschema, lib) {
+                        if is_literal_expr(arg_expr) {
+                            self.errors.push(schema_error(
+                                ErrorCode::TypeMismatch,
+                                format!("@{name} argument type mismatch"),
+                                stmt_id.clone(),
+                                None,
+                                None,
+                            ));
+                        } else {
+                            self.errors.push(schema_error(
+                                ErrorCode::RuntimeError,
+                                format!("@{name} runtime argument type mismatch"),
+                                stmt_id.clone(),
+                                None,
+                                None,
+                            ));
+                        }
+                        if *required {
+                            return Value::Null;
+                        }
+                        eval_args.push(Value::Null);
+                        continue;
+                    }
+                    eval_args.push(val);
+                }
+
+                return match self.registry.functions().call(name, &eval_args) {
+                    Some(Ok(v)) => v,
+                    Some(Err(err)) => {
+                        self.errors.push(schema_error(
+                            ErrorCode::RuntimeError,
+                            format!("@{name} threw: {err}"),
+                            stmt_id,
+                            None,
+                            None,
+                        ));
+                        Value::Null
+                    }
+                    None => Value::Null,
+                };
+            }
+
+            if lib.actions.contains_key(name) {
+                let eval_args: Vec<Value> = args.iter().map(|a| self.eval_expr(a, false)).collect();
+                let pnames = lib.action_param_names(name);
+                let mut params = IndexMap::new();
+                for (idx, pname) in pnames.iter().enumerate() {
+                    if let Some(v) = eval_args.get(idx) {
+                        params.insert(pname.clone(), v.clone());
+                    }
+                }
+                return Value::Action(ActionPlan {
+                    steps: vec![ActionStep::Custom {
+                        name: name.to_string(),
+                        params,
+                        raw_args: eval_args,
+                    }],
+                });
+            }
+
+            self.errors.push(schema_error(
+                ErrorCode::UnknownFunction,
+                format!("Unknown function or action `@{name}`"),
+                self.current_stmt.clone(),
+                None,
+                None,
+            ));
+            return Value::Null;
+        }
+
+        // Permissive mode (standard GPUI rendering).
         if self.registry.functions().has(name) {
             let eval_args: Vec<Value> = args.iter().map(|a| self.eval_expr(a, false)).collect();
             return match self.registry.functions().call(name, &eval_args) {
                 Some(Ok(v)) => v,
                 Some(Err(err)) => {
-                    self.errors.push(ParseError {
-                        code: ErrorCode::RuntimeError,
-                        message: format!("@{name} threw: {err}"),
-                        statement_id: None,
-                        line: None,
-                    });
+                    self.errors.push(ParseError::simple(
+                        ErrorCode::RuntimeError,
+                        format!("@{name} threw: {err}"),
+                        self.current_stmt.clone(),
+                        None,
+                    ));
                     Value::Null
                 }
                 None => Value::Null,
             };
         }
 
-        // 4. Registered custom `@Action`.
         if let Some(action_schema) = self.registry.action_schema(name) {
             let eval_args: Vec<Value> = args.iter().map(|a| self.eval_expr(a, false)).collect();
             let mut params = IndexMap::new();
@@ -820,13 +1305,12 @@ impl<'a> EvalCtx<'a> {
             });
         }
 
-        // 5. Unknown `@Name`: report diagnostic and return `null` without breaking rendering.
-        self.errors.push(ParseError {
-            code: ErrorCode::UnknownFunction,
-            message: format!("Unknown function or action `@{name}`"),
-            statement_id: None,
-            line: None,
-        });
+        self.errors.push(ParseError::simple(
+            ErrorCode::UnknownFunction,
+            format!("Unknown function or action `@{name}`"),
+            self.current_stmt.clone(),
+            None,
+        ));
         Value::Null
     }
 
@@ -875,6 +1359,7 @@ impl<'a> EvalCtx<'a> {
             "Run" => {
                 let statement_id = match args.first() {
                     Some(Expr::Ref(id)) => id.clone(),
+                    Some(Expr::StateRef(id)) => format!("${id}"),
                     Some(Expr::String(id)) => id.clone(),
                     _ => return Value::Action(ActionPlan::default()),
                 };
@@ -886,23 +1371,66 @@ impl<'a> EvalCtx<'a> {
     }
 }
 
-/// Evaluate member access `base.field`, including OpenUI Lang array column plucking (`rows.title`).
+fn coerce_number(val: &Value) -> f64 {
+    match val {
+        Value::Number(n) => {
+            if n.is_nan() {
+                0.0
+            } else {
+                *n
+            }
+        }
+        Value::Bool(true) => 1.0,
+        Value::Bool(false) | Value::Null => 0.0,
+        Value::String(s) => s.trim().parse::<f64>().unwrap_or(0.0),
+        _ => 0.0,
+    }
+}
+
+/// Evaluate dot member access `base.field`:
+/// - `rows.length` -> array length (`evaluation/006`)
+/// - `o.0` on Object -> key `"0"` (`grammar/009`)
+/// - `rows.name` / `m.0` on Array -> column pluck across array elements (`grammar/009`, `evaluation/006`)
 fn eval_member(base: &Value, field: &str) -> Value {
     match base {
         Value::Object(map) => map.get(field).cloned().unwrap_or(Value::Null),
         Value::Array(items) => {
-            if let Ok(idx) = field.parse::<usize>() {
-                return items.get(idx).cloned().unwrap_or(Value::Null);
+            if field == "length" {
+                return Value::Number(items.len() as f64);
             }
-            // OpenUI Lang array column pluck: `data.rows.title` plucks `title` from every element.
             let plucked: Vec<Value> = items
                 .iter()
                 .map(|item| match item {
                     Value::Object(map) => map.get(field).cloned().unwrap_or(Value::Null),
+                    Value::Array(sub) => field
+                        .parse::<usize>()
+                        .ok()
+                        .and_then(|i| sub.get(i).cloned())
+                        .unwrap_or(Value::Null),
                     _ => Value::Null,
                 })
                 .collect();
             Value::Array(plucked)
+        }
+        Value::String(s) if field == "length" => Value::Number(s.chars().count() as f64),
+        _ => Value::Null,
+    }
+}
+
+/// Evaluate bracket indexing `base[idx]`: `rows[1]`, `o["k"]`, `m[1][0]`, `o[null] -> null`.
+fn eval_index(base: &Value, idx: &Value) -> Value {
+    if idx.is_null() {
+        return Value::Null;
+    }
+    match base {
+        Value::Array(items) => idx
+            .as_f64()
+            .filter(|n| *n >= 0.0)
+            .and_then(|n| items.get(n as usize).cloned())
+            .unwrap_or(Value::Null),
+        Value::Object(map) => {
+            let key = idx.to_display_string();
+            map.get(&key).cloned().unwrap_or(Value::Null)
         }
         _ => Value::Null,
     }

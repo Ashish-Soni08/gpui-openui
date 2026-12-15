@@ -261,6 +261,22 @@ impl ComponentRegistry {
         self.renderers.insert(name, Arc::new(renderer));
     }
 
+    /// Register a strongly-typed `#[derive(OpenUIComponent)]` component with automatic prop decoding.
+    pub fn register_typed<T, F>(&mut self, renderer: F)
+    where
+        T: crate::derive::OpenUIComponentProps + 'static,
+        F: Fn(T, &mut Window, &RenderContext<'_>) -> AnyElement + Send + Sync + 'static,
+    {
+        let schema = T::component_schema();
+        self.register_component(
+            schema,
+            move |node, window, ctx| match T::from_element_node(node) {
+                Ok(props) => renderer(props, window, ctx),
+                Err(_) => crate::components::render_fallback_element(node, ctx),
+            },
+        );
+    }
+
     /// Register a schema without a GPUI renderer (useful for headless parser/conformance tests).
     pub fn register_schema(&mut self, schema: ComponentSchema) {
         self.schemas.insert(schema.name.clone(), schema);
@@ -302,6 +318,10 @@ impl ComponentRegistry {
 
     pub fn component_count(&self) -> usize {
         self.schemas.len()
+    }
+
+    pub fn has_renderer(&self, name: &str) -> bool {
+        self.renderers.contains_key(name)
     }
 
     pub fn render_element(

@@ -19,7 +19,10 @@
 //!   token-by-token Demo Streamer.
 
 pub mod ast;
+pub mod charts;
 pub mod components;
+pub mod derive;
+pub mod forms_cards;
 pub mod functions;
 pub mod lexer;
 pub mod parser;
@@ -28,23 +31,33 @@ pub mod renderer;
 pub mod runtime;
 pub mod stream;
 pub mod theme;
+pub mod validation;
 pub mod value;
 
 pub use ast::{
     BinaryOp, ErrorCode, Expr, ParseError, ParseMeta, ParseResult, Program, Statement,
     StatementKind, UnaryOp,
 };
+pub use components::STANDARD_OPENUI_COMPONENTS;
+pub use derive::{OpenUIChoice, OpenUIComponentProps, OpenUIFromValue};
 pub use functions::{FunctionDef, FunctionRegistry};
+pub use gpui;
+pub use gpui_openui_macros::{OpenUIChoice, OpenUIComponent};
 pub use parser::{StreamingParser, merge_programs, parse};
 pub use registry::{
     ActionSchema, ComponentRegistry, ComponentRenderer, ComponentSchema, InteractionCallbacks,
     PromptOptions, PropSchema, RenderContext,
 };
 pub use renderer::{HostActionCallback, OpenUIRenderer};
-pub use runtime::{EvalResult, StateStore, ToolProvider, evaluate_program, execute_action_plan};
+pub use runtime::{
+    EvalResult, StateStore, ToolProvider, evaluate_program, evaluate_program_with_schema,
+    execute_action_plan,
+};
+pub use serde_json;
 pub use stream::{
     DEMO_PRESETS, DemoPreset, LlmProvider, SseClientConfig, StreamEvent, StreamSpeed,
     parse_sse_delta, split_into_llm_tokens, stream_chat_completion, stream_demo_program,
 };
 pub use theme::{Theme, ThemeMode};
+pub use validation::{LibrarySchema, serialize_to_openui, validate_field};
 pub use value::{ActionEvent, ActionPlan, ActionStep, ElementNode, Value};

@@ -541,6 +541,12 @@ fn streaming_state_defaults_converge_across_partial_chunks() {
         Some(&Value::String("services".into()))
     );
     assert_eq!(store.get("flag"), Some(&Value::Bool(false)));
+    assert_eq!(
+        store.all_state().len(),
+        3,
+        "stale mid-stream partial $state prefixes must be pruned: {:?}",
+        store.all_state()
+    );
     if let Value::Element(el) = &eval.root.unwrap().prop_array("children").unwrap()[0] {
         assert_eq!(el.prop_str("text").as_deref(), Some("30d:services:false"));
     } else {

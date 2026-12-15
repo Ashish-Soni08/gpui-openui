@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 pub struct Program {
     /// Ordered statement map; duplicate definitions follow "last definition wins".
     pub statements: IndexMap<String, Statement>,
-    /// Preserved declaration order of statement names (most recent position).
+    /// Preserved declaration order of statement names.
     pub order: Vec<String>,
     /// Declared `$variable` statements (`$name = expr`).
     pub state_declarations: IndexMap<String, Expr>,
@@ -78,10 +78,15 @@ pub enum Expr {
         name: String,
         args: Vec<Expr>,
     },
-    /// Member access (`data.rows.title`, `items.0`).
+    /// Dot member access (`data.rows.title`, `o.0`, `rows.length`).
     Member {
         object: Box<Expr>,
         field: String,
+    },
+    /// Bracket index access (`rows[1]`, `o["k"]`, `m[1][0]`).
+    Index {
+        object: Box<Expr>,
+        index: Box<Expr>,
     },
     /// Unary operator (`!x`, `-5`).
     Unary {
@@ -141,6 +146,7 @@ pub enum ErrorCode {
     MissingRequired,
     NullRequired,
     ExcessArgs,
+    InlineReserved,
     RuntimeError,
 }
 
@@ -151,6 +157,46 @@ pub struct ParseError {
     pub message: String,
     pub statement_id: Option<String>,
     pub line: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub component: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+}
+
+impl ParseError {
+    pub fn simple(
+        code: ErrorCode,
+        message: impl Into<String>,
+        statement_id: Option<String>,
+        line: Option<usize>,
+    ) -> Self {
+        Self {
+            code,
+            message: message.into(),
+            statement_id,
+            line,
+            source: Some("parser".into()),
+            component: None,
+            path: None,
+        }
+    }
+
+    pub fn with_component(mut self, component: impl Into<String>) -> Self {
+        self.component = Some(component.into());
+        self
+    }
+
+    pub fn with_path(mut self, path: impl Into<String>) -> Self {
+        self.path = Some(path.into());
+        self
+    }
+
+    pub fn with_source(mut self, source: impl Into<String>) -> Self {
+        self.source = Some(source.into());
+        self
+    }
 }
 
 /// Metadata computed for each parse pass.

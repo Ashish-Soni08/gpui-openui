@@ -12,12 +12,14 @@ readme = "../../README.md"
 
 [dependencies]
 gpui = "0.3.0"
+gpui-openui-macros = { path = "../gpui-openui-macros", version = "0.1.0" }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 indexmap = { version = "2.9", features = ["serde"] }
 thiserror = "2.0"
 async-channel = "2.5"
 ureq = { version = "3.0", features = ["json"] }
+regex = "1.11"
 
 [dev-dependencies]
 gpui_platform = { version = "0.3.0", features = ["x11", "wayland"] }
