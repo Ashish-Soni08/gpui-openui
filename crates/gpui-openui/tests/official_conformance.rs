@@ -57,15 +57,17 @@ fn load_test_library() -> (LibrarySchema, ComponentRegistry) {
 
 fn summarize_action(step: &ActionStep, schema: &LibrarySchema) -> JsonValue {
     match step {
-        ActionStep::ToAssistant { message, context } => {
+        ActionStep::ToAssistant {
+            message, context, ..
+        } => {
             let args = match context {
                 Some(c) if !c.is_null() => vec![json!(message), summarize_value(c, schema)],
                 _ => vec![json!(message)],
             };
             json!({ "action": "ToAssistant", "args": args })
         }
-        ActionStep::OpenUrl { url } => json!({ "action": "OpenUrl", "args": [url] }),
-        ActionStep::SetState { target, value } => {
+        ActionStep::OpenUrl { url, .. } => json!({ "action": "OpenUrl", "args": [url] }),
+        ActionStep::SetState { target, value, .. } => {
             json!({ "action": "Set", "args": [format!("${target}"), summarize_value(value, schema)] })
         }
         ActionStep::ResetState { targets } => {
@@ -77,6 +79,7 @@ fn summarize_action(step: &ActionStep, schema: &LibrarySchema) -> JsonValue {
             name,
             params,
             raw_args,
+            ..
         } => {
             let keys = schema.action_param_names(name);
             let args: Vec<JsonValue> = if !keys.is_empty() {
@@ -307,7 +310,7 @@ fn check_program_case(
             .filter_map(JsonValue::as_str)
             .map(str::to_string)
             .collect();
-        let got = statements_override.unwrap_or_else(|| program.order.clone());
+        let got = statements_override.unwrap_or_else(|| program.statement_order());
         if want != got {
             diffs.push(format!("statements: expected {want:?}, got {got:?}"));
         }
@@ -685,7 +688,7 @@ fn official_openui_lang_1_0_conformance_suite() {
                     false,
                     &patch.meta.errors,
                     &expected,
-                    Some(merged.order.clone()),
+                    Some(merged.statement_order()),
                     &schema,
                     &reg,
                 ) {

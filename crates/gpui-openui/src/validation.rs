@@ -1,10 +1,22 @@
+use std::sync::OnceLock;
+
 use indexmap::IndexMap;
 use regex::Regex;
 use serde_json::Value as JsonValue;
 
 use crate::ast::{ErrorCode, Expr, ParseError, Program};
 use crate::registry::ComponentRegistry;
-use crate::value::{ElementNode, Value, format_number};
+use crate::value::{ActionStep, ElementNode, Value, format_number};
+
+fn bindable_prop_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"(\w+)\??:\s*\$binding<").expect("valid static regex"))
+}
+
+fn email_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"^[^\s@]+@[^\s@]+\.[^\s@]+$").expect("valid static regex"))
+}
 
 /// OpenUI Lang 1.0 JSON Schema wrapper (e.g. loaded from `spec/fixtures/1.0/library.json`).
 #[derive(Debug, Clone)]
@@ -51,7 +63,7 @@ impl LibrarySchema {
         }
 
         let mut bindable_props = IndexMap::new();
-        let re = Regex::new(r"(\w+)\??:\s*\$binding<").unwrap();
+        let re = bindable_prop_regex();
         if let Some(comps) = spec.get("components").and_then(JsonValue::as_object) {
             for (cname, info) in comps {
                 let sig = info
@@ -90,41 +102,15 @@ impl LibrarySchema {
     }
 
     pub fn component_prop_entries(&self, name: &str) -> Vec<(String, JsonValue, bool)> {
-        let Some(def) = self.defs.get(name) else {
-            return Vec::new();
-        };
-        let required_set: Vec<&str> = def
-            .get("required")
-            .and_then(JsonValue::as_array)
-            .map(|a| a.iter().filter_map(JsonValue::as_str).collect())
-            .unwrap_or_default();
-
-        let mut out = Vec::new();
-        if let Some(props) = def.get("properties").and_then(JsonValue::as_object) {
-            for (k, v) in props {
-                let req = required_set.iter().any(|r| r == k);
-                out.push((k.clone(), v.clone(), req));
-            }
-        }
-        out
+        self.defs
+            .get(name)
+            .map(extract_object_schema_entries)
+            .unwrap_or_default()
     }
 
     pub fn function_param_entries(&self, name: &str) -> Option<Vec<(String, JsonValue, bool)>> {
-        let def = self.functions.get(name)?;
-        let params = def.get("params")?;
-        let required_set: Vec<&str> = params
-            .get("required")
-            .and_then(JsonValue::as_array)
-            .map(|a| a.iter().filter_map(JsonValue::as_str).collect())
-            .unwrap_or_default();
-        let mut out = Vec::new();
-        if let Some(props) = params.get("properties").and_then(JsonValue::as_object) {
-            for (k, v) in props {
-                let req = required_set.iter().any(|r| r == k);
-                out.push((k.clone(), v.clone(), req));
-            }
-        }
-        Some(out)
+        let params = self.functions.get(name)?.get("params")?;
+        Some(extract_object_schema_entries(params))
     }
 
     pub fn action_param_names(&self, name: &str) -> Vec<String> {
@@ -135,6 +121,33 @@ impl LibrarySchema {
             .and_then(JsonValue::as_object)
             .map(|m| m.keys().cloned().collect())
             .unwrap_or_default()
+    }
+}
+
+fn extract_object_schema_entries(obj: &JsonValue) -> Vec<(String, JsonValue, bool)> {
+    let required_set: Vec<&str> = obj
+        .get("required")
+        .and_then(JsonValue::as_array)
+        .map(|a| a.iter().filter_map(JsonValue::as_str).collect())
+        .unwrap_or_default();
+
+    let mut out = Vec::new();
+    if let Some(props) = obj.get("properties").and_then(JsonValue::as_object) {
+        for (k, v) in props {
+            let req = required_set.iter().any(|r| r == k);
+            out.push((k.clone(), v.clone(), req));
+        }
+    }
+    out
+}
+
+fn json_values_match(a: &JsonValue, b: &JsonValue) -> bool {
+    match (a, b) {
+        (JsonValue::Number(na), JsonValue::Number(nb)) => match (na.as_f64(), nb.as_f64()) {
+            (Some(fa), Some(fb)) => fa == fb,
+            _ => na == nb,
+        },
+        _ => a == b,
     }
 }
 
@@ -186,17 +199,18 @@ pub fn value_matches_schema(val: &Value, prop_schema: &JsonValue, lib: &LibraryS
     // `enum`
     if let Some(enum_vals) = prop_schema.get("enum").and_then(JsonValue::as_array) {
         let j = val.to_json();
-        return enum_vals.iter().any(|e| e == &j);
+        return enum_vals.iter().any(|e| json_values_match(e, &j));
     }
 
     // `const`
     if let Some(c) = prop_schema.get("const") {
-        return &val.to_json() == c;
+        return json_values_match(&val.to_json(), c);
     }
 
     match prop_schema.get("type").and_then(JsonValue::as_str) {
         Some("string") => matches!(val, Value::String(_)),
-        Some("number") | Some("integer") => matches!(val, Value::Number(_)),
+        Some("number") => matches!(val, Value::Number(n) if n.is_finite()),
+        Some("integer") => matches!(val, Value::Number(n) if n.is_finite() && n.fract() == 0.0),
         Some("boolean") => matches!(val, Value::Bool(_)),
         Some("array") => matches!(val, Value::Array(_)),
         Some("object") => matches!(val, Value::Object(_)),
@@ -249,8 +263,7 @@ pub fn validate_field(value: &JsonValue, rules: &JsonValue) -> Option<String> {
 
     if obj.get("email").and_then(JsonValue::as_bool) == Some(true) {
         let s = as_str.unwrap_or("");
-        let email_re = Regex::new(r"^[^\s@]+@[^\s@]+\.[^\s@]+$").unwrap();
-        if !email_re.is_match(s) {
+        if !email_regex().is_match(s) {
             return Some("Invalid email address".into());
         }
     }
@@ -265,7 +278,6 @@ pub fn validate_field(value: &JsonValue, rules: &JsonValue) -> Option<String> {
     }
 
     if obj.get("numeric").and_then(JsonValue::as_bool) == Some(true) {
-        // Matches JS `parseFloat` semantics per `state/005-validation-rules` (`"12abc"` -> 12 -> valid, `"abc"` -> NaN -> invalid).
         let ok = match value {
             JsonValue::Number(_) => true,
             JsonValue::String(s) => parse_js_float_prefix(s).is_some(),
@@ -387,7 +399,6 @@ fn serialize_element(node: &ElementNode, registry: &ComponentRegistry) -> String
         })
         .collect();
 
-    // Trim trailing `null`s for compact output.
     while args.last().is_some_and(|a| a == "null") {
         args.pop();
     }
@@ -422,7 +433,9 @@ fn serialize_value(val: &Value, registry: &ComponentRegistry) -> String {
                 .steps
                 .iter()
                 .map(|s| match s {
-                    crate::value::ActionStep::ToAssistant { message, context } => {
+                    ActionStep::ToAssistant {
+                        message, context, ..
+                    } => {
                         let m = serde_json::to_string(message).unwrap_or_default();
                         match context {
                             Some(c) if !c.is_null() => {
@@ -431,23 +444,23 @@ fn serialize_value(val: &Value, registry: &ComponentRegistry) -> String {
                             _ => format!("@ToAssistant({m})"),
                         }
                     }
-                    crate::value::ActionStep::OpenUrl { url } => {
+                    ActionStep::OpenUrl { url, .. } => {
                         format!(
                             "@OpenUrl({})",
                             serde_json::to_string(url).unwrap_or_default()
                         )
                     }
-                    crate::value::ActionStep::SetState { target, value } => {
+                    ActionStep::SetState { target, value, .. } => {
                         format!("@Set(${target}, {})", serialize_value(value, registry))
                     }
-                    crate::value::ActionStep::ResetState { targets } => {
+                    ActionStep::ResetState { targets } => {
                         let ts: Vec<String> = targets.iter().map(|t| format!("${t}")).collect();
                         format!("@Reset({})", ts.join(", "))
                     }
-                    crate::value::ActionStep::Run { statement_id } => {
+                    ActionStep::Run { statement_id } => {
                         format!("@Run({statement_id})")
                     }
-                    crate::value::ActionStep::Custom { name, raw_args, .. } => {
+                    ActionStep::Custom { name, raw_args, .. } => {
                         let a: Vec<String> = raw_args
                             .iter()
                             .map(|v| serialize_value(v, registry))
@@ -464,12 +477,24 @@ fn serialize_value(val: &Value, registry: &ComponentRegistry) -> String {
 /// Check if an AST expression is a literal (contains no `$state`, `Ref`, or `@Call`),
 /// used for compile-time validation of custom function literal arguments (`errors/014`).
 pub fn is_literal_expr(expr: &Expr) -> bool {
+    is_literal_expr_bounded(expr, 0)
+}
+
+fn is_literal_expr_bounded(expr: &Expr, depth: usize) -> bool {
+    if depth >= 128 {
+        return false;
+    }
     match expr {
         Expr::Null | Expr::Bool(_) | Expr::Number(_) | Expr::String(_) => true,
-        Expr::Array(items) => items.iter().all(is_literal_expr),
-        Expr::Object(entries) => entries.iter().all(|(_, v)| is_literal_expr(v)),
-        Expr::Unary { operand, .. } => is_literal_expr(operand),
-        Expr::Binary { left, right, .. } => is_literal_expr(left) && is_literal_expr(right),
+        Expr::Array(_) | Expr::Object(_) | Expr::Unary { .. } | Expr::Binary { .. } => {
+            let mut all_ok = true;
+            expr.for_each_child(|child| {
+                if all_ok && !is_literal_expr_bounded(child, depth + 1) {
+                    all_ok = false;
+                }
+            });
+            all_ok
+        }
         _ => false,
     }
 }

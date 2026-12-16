@@ -3,6 +3,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map as JsonMap, Number as JsonNumber, Value as JsonValue};
 use std::fmt;
 
+use crate::ast::Expr;
+
+const MAX_VALUE_DEPTH: usize = 128;
+
 /// Runtime value evaluated from an OpenUI Lang 1.0 expression.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(untagged)]
@@ -18,16 +22,12 @@ pub enum Value {
     StateBinding(StateBinding),
 }
 
-/// Two-way reactive binding to a `$variable` declared in the program.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// Two-way reactive binding to a `$variable` declared in the program, carrying its lossless value.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct StateBinding {
     pub name: String,
-    pub value: Box<ValueSnapshot>,
+    pub value: Box<Value>,
 }
-
-/// Serializable snapshot wrapper to keep `StateBinding` `Eq`-friendly when needed.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ValueSnapshot(pub String);
 
 /// Evaluated UI component node ready for GPUI rendering.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -64,6 +64,10 @@ impl ElementNode {
     pub fn prop_array(&self, name: &str) -> Option<&[Value]> {
         match self.props.get(name) {
             Some(Value::Array(items)) => Some(items.as_slice()),
+            Some(Value::StateBinding(b)) => match b.value.as_ref() {
+                Value::Array(items) => Some(items.as_slice()),
+                _ => None,
+            },
             _ => None,
         }
     }
@@ -82,11 +86,18 @@ impl ElementNode {
         }
     }
 
-    /// Recursively count all `ElementNode`s in this subtree (including self).
+    /// Recursively count all `ElementNode`s in this subtree (including self), bounded by depth.
     pub fn count_elements(&self) -> usize {
-        let mut total = 1;
+        self.count_elements_bounded(0)
+    }
+
+    fn count_elements_bounded(&self, depth: usize) -> usize {
+        if depth >= MAX_VALUE_DEPTH {
+            return 1;
+        }
+        let mut total = 1usize;
         for v in self.props.values() {
-            total += v.count_elements();
+            total = total.saturating_add(v.count_elements_bounded(depth + 1));
         }
         total
     }
@@ -98,6 +109,13 @@ pub struct ActionPlan {
     pub steps: Vec<ActionStep>,
 }
 
+/// Lazy AST expression bundle evaluated at action-execution time against live `$state`.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct LazyActionExprs {
+    pub args: Vec<Expr>,
+    pub loop_scope: IndexMap<String, Value>,
+}
+
 /// Individual step inside an `ActionPlan`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum ActionStep {
@@ -105,11 +123,22 @@ pub enum ActionStep {
     ToAssistant {
         message: String,
         context: Option<Value>,
+        #[serde(skip)]
+        lazy: Option<LazyActionExprs>,
     },
     /// `@OpenUrl(url)`
-    OpenUrl { url: String },
-    /// `@Set($var, value)` — value is re-evaluated or captured as an expression/value.
-    SetState { target: String, value: Value },
+    OpenUrl {
+        url: String,
+        #[serde(skip)]
+        lazy: Option<LazyActionExprs>,
+    },
+    /// `@Set($var, value)` — lazily re-evaluated against mutated `$state` when executed.
+    SetState {
+        target: String,
+        value: Value,
+        #[serde(skip)]
+        lazy: Option<LazyActionExprs>,
+    },
     /// `@Reset($var1, $var2, ...)`
     ResetState { targets: Vec<String> },
     /// `@Run(ref)` — run a `Mutation` or re-fetch a `Query`.
@@ -119,6 +148,8 @@ pub enum ActionStep {
         name: String,
         params: IndexMap<String, Value>,
         raw_args: Vec<Value>,
+        #[serde(skip)]
+        lazy: Option<LazyActionExprs>,
     },
 }
 
@@ -142,6 +173,14 @@ impl Value {
         matches!(self, Value::Null)
     }
 
+    /// Unwrap a `StateBinding` to its underlying value if present.
+    pub fn unwrap_binding(&self) -> &Value {
+        match self {
+            Value::StateBinding(b) => b.value.as_ref(),
+            other => other,
+        }
+    }
+
     pub fn is_truthy(&self) -> bool {
         match self {
             Value::Null => false,
@@ -151,12 +190,7 @@ impl Value {
             Value::Array(a) => !a.is_empty(),
             Value::Object(o) => !o.is_empty(),
             Value::Element(_) | Value::Action(_) => true,
-            Value::StateBinding(b) => {
-                !b.value.0.is_empty()
-                    && b.value.0 != "false"
-                    && b.value.0 != "null"
-                    && b.value.0 != "0"
-            }
+            Value::StateBinding(b) => b.value.is_truthy(),
         }
     }
 
@@ -165,25 +199,23 @@ impl Value {
             Value::Bool(b) => Some(*b),
             Value::String(s) if s.eq_ignore_ascii_case("true") => Some(true),
             Value::String(s) if s.eq_ignore_ascii_case("false") => Some(false),
-            Value::Number(n) => Some(*n != 0.0),
-            Value::StateBinding(b) => match b.value.0.as_str() {
-                "true" => Some(true),
-                "false" => Some(false),
-                _ => None,
-            },
+            Value::Number(n) if n.is_finite() => Some(*n != 0.0),
+            Value::StateBinding(b) => b.value.as_bool(),
             _ => None,
         }
     }
 
+    /// Return a finite floating-point representation, rejecting `NaN` and `Infinity`.
     pub fn as_f64(&self) -> Option<f64> {
-        match self {
+        let raw = match self {
             Value::Number(n) => Some(*n),
             Value::Bool(true) => Some(1.0),
             Value::Bool(false) => Some(0.0),
             Value::String(s) => s.trim().parse::<f64>().ok(),
-            Value::StateBinding(b) => b.value.0.trim().parse::<f64>().ok(),
+            Value::StateBinding(b) => b.value.as_f64(),
             _ => None,
-        }
+        };
+        raw.filter(|n| n.is_finite())
     }
 
     pub fn as_opt_string(&self) -> Option<String> {
@@ -192,7 +224,7 @@ impl Value {
             Value::String(s) => Some(s.clone()),
             Value::Number(n) => Some(format_number(*n)),
             Value::Bool(b) => Some(b.to_string()),
-            Value::StateBinding(b) => Some(b.value.0.clone()),
+            Value::StateBinding(b) => b.value.as_opt_string(),
             _ => None,
         }
     }
@@ -210,20 +242,38 @@ impl Value {
             Value::Object(_) => self.to_json().to_string(),
             Value::Element(el) => format!("<{}>", el.component),
             Value::Action(plan) => format!("Action({} steps)", plan.steps.len()),
-            Value::StateBinding(b) => b.value.0.clone(),
+            Value::StateBinding(b) => b.value.to_display_string(),
         }
     }
 
     pub fn count_elements(&self) -> usize {
+        self.count_elements_bounded(0)
+    }
+
+    fn count_elements_bounded(&self, depth: usize) -> usize {
+        if depth >= MAX_VALUE_DEPTH {
+            return 0;
+        }
         match self {
-            Value::Element(el) => el.count_elements(),
-            Value::Array(items) => items.iter().map(Value::count_elements).sum(),
-            Value::Object(map) => map.values().map(Value::count_elements).sum(),
+            Value::Element(el) => el.count_elements_bounded(depth),
+            Value::Array(items) => items.iter().fold(0usize, |acc, v| {
+                acc.saturating_add(v.count_elements_bounded(depth + 1))
+            }),
+            Value::Object(map) => map.values().fold(0usize, |acc, v| {
+                acc.saturating_add(v.count_elements_bounded(depth + 1))
+            }),
             _ => 0,
         }
     }
 
     pub fn to_json(&self) -> JsonValue {
+        self.to_json_bounded(0)
+    }
+
+    fn to_json_bounded(&self, depth: usize) -> JsonValue {
+        if depth >= MAX_VALUE_DEPTH {
+            return JsonValue::Null;
+        }
         match self {
             Value::Null => JsonValue::Null,
             Value::Bool(b) => JsonValue::Bool(*b),
@@ -231,11 +281,13 @@ impl Value {
                 .map(JsonValue::Number)
                 .unwrap_or(JsonValue::Null),
             Value::String(s) => JsonValue::String(s.clone()),
-            Value::Array(items) => JsonValue::Array(items.iter().map(Value::to_json).collect()),
+            Value::Array(items) => {
+                JsonValue::Array(items.iter().map(|v| v.to_json_bounded(depth + 1)).collect())
+            }
             Value::Object(map) => {
                 let mut obj = JsonMap::new();
                 for (k, v) in map {
-                    obj.insert(k.clone(), v.to_json());
+                    obj.insert(k.clone(), v.to_json_bounded(depth + 1));
                 }
                 JsonValue::Object(obj)
             }
@@ -244,7 +296,7 @@ impl Value {
                 obj.insert("type".into(), JsonValue::String(el.component.clone()));
                 let mut props = JsonMap::new();
                 for (k, v) in &el.props {
-                    props.insert(k.clone(), v.to_json());
+                    props.insert(k.clone(), v.to_json_bounded(depth + 1));
                 }
                 obj.insert("props".into(), JsonValue::Object(props));
                 JsonValue::Object(obj)

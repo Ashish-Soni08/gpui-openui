@@ -48,7 +48,6 @@ pub struct ExtractedDocument {
     pub source: String,
     pub host_context: Option<serde_json::Value>,
     pub has_end_marker: bool,
-    pub incomplete_fence: bool,
 }
 
 /// Unwrap OpenUI Lang 1.0 stored message markers (`]]>openui:content`, `]]>openui:context`,
@@ -124,17 +123,16 @@ pub fn extract_document(raw: &str) -> ExtractedDocument {
         serde_json::from_str::<serde_json::Value>(context_buf.trim()).ok()
     };
 
-    let (source, incomplete_fence) = extract_fenced_blocks(&body);
+    let source = extract_fenced_blocks(&body);
 
     ExtractedDocument {
         source,
         host_context,
         has_end_marker,
-        incomplete_fence,
     }
 }
 
-fn extract_fenced_blocks(input: &str) -> (String, bool) {
+fn extract_fenced_blocks(input: &str) -> String {
     let mut blocks: Vec<String> = Vec::new();
     let mut in_fence = false;
     let mut current = String::new();
@@ -177,11 +175,9 @@ fn extract_fenced_blocks(input: &str) -> (String, bool) {
         if in_fence && !current.is_empty() {
             blocks.push(current);
         }
-        // Per grammar/003-fence-multiple-joined: an unclosed fence whose statements are complete
-        // is NOT considered incomplete.
-        (blocks.join("\n"), false)
+        blocks.join("\n")
     } else {
-        (input.to_string(), false)
+        input.to_string()
     }
 }
 
@@ -288,24 +284,49 @@ pub fn tokenize(input: &str) -> LexOutput {
                         }
                         b'u' => {
                             i += 1;
-                            if i + 4 <= len {
-                                let hex = &input[i..i + 4];
-                                if let Ok(code) = u32::from_str_radix(hex, 16)
-                                    && let Some(c) = char::from_u32(code)
-                                {
-                                    out.push(c);
-                                    i += 4;
-                                    continue;
-                                }
-                            } else {
+                            if i + 4 > len {
                                 unterminated_string = true;
                                 i = len;
                                 break;
                             }
+                            if bytes[i..i + 4].iter().all(u8::is_ascii_hexdigit)
+                                && let Ok(code) = u32::from_str_radix(&input[i..i + 4], 16)
+                            {
+                                if (0xD800..=0xDBFF).contains(&code)
+                                    && i + 10 <= len
+                                    && bytes[i + 4] == b'\\'
+                                    && bytes[i + 5] == b'u'
+                                    && bytes[i + 6..i + 10].iter().all(u8::is_ascii_hexdigit)
+                                    && let Ok(low) = u32::from_str_radix(&input[i + 6..i + 10], 16)
+                                    && (0xDC00..=0xDFFF).contains(&low)
+                                {
+                                    let combined =
+                                        0x10000 + (((code - 0xD800) << 10) | (low - 0xDC00));
+                                    if let Some(c) = char::from_u32(combined) {
+                                        out.push(c);
+                                        i += 10;
+                                        continue;
+                                    }
+                                }
+                                if let Some(c) = char::from_u32(code) {
+                                    out.push(c);
+                                    i += 4;
+                                    continue;
+                                }
+                            }
+                            // Malformed `\u` escape: emit `'u'` and resume scanning cleanly at char boundary.
+                            out.push('u');
                         }
-                        other => {
-                            out.push(other as char);
-                            i += 1;
+                        _ => {
+                            if let Some(c) = input[i..].chars().next() {
+                                if c == '\n' {
+                                    line += 1;
+                                }
+                                out.push(c);
+                                i += c.len_utf8();
+                            } else {
+                                break;
+                            }
                         }
                     }
                 } else {

@@ -1,3 +1,4 @@
+use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -60,8 +61,8 @@ impl FunctionRegistry {
         self.custom.contains_key(name)
     }
 
-    /// Call either a built-in function (checked first) or a registered custom function.
-    /// When `strict_builtins_only` is true, only official OpenUI 1.0 core built-ins run before custom lookup.
+    /// Call either a core built-in function (highest precedence), a registered custom function,
+    /// or an extended convenience built-in function.
     pub fn call(&self, name: &str, args: &[Value]) -> Option<Result<Value, String>> {
         if let Some(res) = call_core_builtin(name, args) {
             return Some(res);
@@ -119,14 +120,18 @@ pub fn is_builtin_action(name: &str) -> bool {
     )
 }
 
+fn eval_count(arg: Option<&Value>) -> Value {
+    match arg {
+        Some(Value::Array(items)) => Value::Number(items.len() as f64),
+        Some(Value::String(s)) => Value::Number(s.chars().count() as f64),
+        Some(Value::Object(map)) => Value::Number(map.len() as f64),
+        _ => Value::Number(0.0),
+    }
+}
+
 fn call_core_builtin(name: &str, args: &[Value]) -> Option<Result<Value, String>> {
     let val = match name {
-        "Count" => match args.first() {
-            Some(Value::Array(items)) => Value::Number(items.len() as f64),
-            Some(Value::String(s)) => Value::Number(s.chars().count() as f64),
-            Some(Value::Object(map)) => Value::Number(map.len() as f64),
-            _ => Value::Number(0.0),
-        },
+        "Count" => eval_count(args.first()),
         "Sum" => {
             let nums = collect_numbers(args.first());
             Value::Number(nums.into_iter().sum())
@@ -165,9 +170,16 @@ fn call_core_builtin(name: &str, args: &[Value]) -> Option<Result<Value, String>
         "Filter" => eval_filter(args),
         "Sort" => eval_sort(args),
         "Round" => {
-            let decimals = args.get(1).and_then(Value::as_f64).unwrap_or(0.0).max(0.0) as i32;
+            let decimals = args
+                .get(1)
+                .and_then(Value::as_f64)
+                .unwrap_or(0.0)
+                .clamp(0.0, 12.0) as i32;
             let factor = 10_f64.powi(decimals);
-            map_numeric_or_array(args.first(), |n| (n * factor).round() / factor)
+            map_numeric_or_array(args.first(), |n| {
+                let r = (n * factor).round() / factor;
+                if r.is_finite() { r } else { n }
+            })
         }
         "Abs" => map_numeric_or_array(args.first(), f64::abs),
         "Floor" => map_numeric_or_array(args.first(), f64::floor),
@@ -179,12 +191,7 @@ fn call_core_builtin(name: &str, args: &[Value]) -> Option<Result<Value, String>
 
 fn call_extended_builtin(name: &str, args: &[Value]) -> Option<Result<Value, String>> {
     let val = match name {
-        "Length" => match args.first() {
-            Some(Value::Array(items)) => Value::Number(items.len() as f64),
-            Some(Value::String(s)) => Value::Number(s.chars().count() as f64),
-            Some(Value::Object(map)) => Value::Number(map.len() as f64),
-            _ => Value::Number(0.0),
-        },
+        "Length" => eval_count(args.first()),
         "Format" => eval_format(args),
         "If" => {
             let cond = args.first().map(Value::is_truthy).unwrap_or(false);
@@ -322,36 +329,125 @@ fn eval_sort(args: &[Value]) -> Value {
         .map(|s| s.eq_ignore_ascii_case("desc"))
         .unwrap_or(false);
 
-    let mut out = items.clone();
-    out.sort_by(|a, b| {
-        let va = if field.is_empty() {
-            a.clone()
-        } else {
-            extract_field(a, &field)
-        };
-        let vb = if field.is_empty() {
-            b.clone()
-        } else {
-            extract_field(b, &field)
-        };
-        let ord = compare_sort_values(&va, &vb);
+    // Precompute total-ordered `SortKey`s so transitivity & reflexivity hold by construction.
+    let mut keyed: Vec<(SortKey, Value)> = items
+        .iter()
+        .map(|item| {
+            let v = if field.is_empty() {
+                item.clone()
+            } else {
+                extract_field(item, &field)
+            };
+            (SortKey::from_value(&v), item.clone())
+        })
+        .collect();
+
+    keyed.sort_by(|(ka, _), (kb, _)| {
+        let ord = ka.cmp(kb);
         if desc { ord.reverse() } else { ord }
     });
-    Value::Array(out)
+
+    Value::Array(keyed.into_iter().map(|(_, v)| v).collect())
 }
 
-/// Locale + numeric aware comparator matching JS `String(a ?? "").localeCompare(String(b ?? ""), undefined, { numeric: true })`.
-fn compare_sort_values(a: &Value, b: &Value) -> std::cmp::Ordering {
-    match (a, b) {
-        (Value::Number(na), Value::Number(nb)) => {
-            na.partial_cmp(nb).unwrap_or(std::cmp::Ordering::Equal)
-        }
-        _ => {
-            let sa = a.to_display_string();
-            let sb = b.to_display_string();
-            locale_numeric_cmp(&sa, &sb)
+/// Wrapper providing a strict total order on `f64` (normalizing `-0.0` to `+0.0`).
+#[derive(Debug, Clone, Copy)]
+struct TotalF64(f64);
+
+impl PartialEq for TotalF64 {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other) == Ordering::Equal
+    }
+}
+impl Eq for TotalF64 {}
+
+impl PartialOrd for TotalF64 {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for TotalF64 {
+    fn cmp(&self, other: &Self) -> Ordering {
+        let a = if self.0 == 0.0 { 0.0 } else { self.0 };
+        let b = if other.0 == 0.0 { 0.0 } else { other.0 };
+        a.total_cmp(&b)
+    }
+}
+
+/// Natural-sort chunk providing a strict total order across mixed digit and text runs.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum NatChunk {
+    /// Digit run compared numerically: `(significant_len, significant_digits, raw_len)`.
+    Num(usize, String, usize),
+    /// Accent-folded lowercase non-digit run.
+    Text(String),
+}
+
+/// Strict total-order sort key guaranteeing Rust 2024 `slice::sort_by` can never panic.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum SortKey {
+    Null,
+    Number(TotalF64),
+    Text {
+        chunks: Vec<NatChunk>,
+        /// Secondary tie-breaker: lowercase before uppercase (`"b" < "B"`).
+        secondary: Vec<(bool, char)>,
+        raw: String,
+    },
+}
+
+impl SortKey {
+    fn from_value(v: &Value) -> Self {
+        match v.unwrap_binding() {
+            Value::Null => SortKey::Null,
+            Value::Number(n) => SortKey::Number(TotalF64(*n)),
+            other => {
+                let raw = other.to_display_string();
+                let chunks = tokenize_natural(&raw);
+                let secondary = raw.chars().map(|c| (c.is_uppercase(), c)).collect();
+                SortKey::Text {
+                    chunks,
+                    secondary,
+                    raw,
+                }
+            }
         }
     }
+}
+
+fn tokenize_natural(s: &str) -> Vec<NatChunk> {
+    let mut chunks = Vec::new();
+    let mut chars = s.chars().peekable();
+    while let Some(&ch) = chars.peek() {
+        if ch.is_ascii_digit() {
+            let mut digits = String::new();
+            while let Some(&c) = chars.peek() {
+                if c.is_ascii_digit() {
+                    digits.push(c);
+                    chars.next();
+                } else {
+                    break;
+                }
+            }
+            let raw_len = digits.len();
+            let trimmed = digits.trim_start_matches('0');
+            let sig = if trimmed.is_empty() { "0" } else { trimmed };
+            chunks.push(NatChunk::Num(sig.len(), sig.to_string(), raw_len));
+        } else {
+            let mut text = String::new();
+            while let Some(&c) = chars.peek() {
+                if !c.is_ascii_digit() {
+                    text.push(fold_base_char(c));
+                    chars.next();
+                } else {
+                    break;
+                }
+            }
+            chunks.push(NatChunk::Text(text));
+        }
+    }
+    chunks
 }
 
 fn fold_base_char(c: char) -> char {
@@ -367,43 +463,6 @@ fn fold_base_char(c: char) -> char {
     }
 }
 
-fn locale_numeric_cmp(a: &str, b: &str) -> std::cmp::Ordering {
-    // Pure numeric strings compare numerically (e.g. "9" < "10" < "100").
-    if let (Ok(na), Ok(nb)) = (a.trim().parse::<f64>(), b.trim().parse::<f64>())
-        && !a.trim().is_empty()
-        && !b.trim().is_empty()
-        && let Some(ord) = na.partial_cmp(&nb)
-        && ord != std::cmp::Ordering::Equal
-    {
-        return ord;
-    }
-
-    // Primary: accent-folded lowercase comparison.
-    let fa: String = a.chars().map(fold_base_char).collect();
-    let fb: String = b.chars().map(fold_base_char).collect();
-    let prim = fa.cmp(&fb);
-    if prim != std::cmp::Ordering::Equal {
-        return prim;
-    }
-
-    // Secondary: lowercase before uppercase (matches en-US localeCompare where "b" < "B").
-    for (ca, cb) in a.chars().zip(b.chars()) {
-        if ca != cb {
-            let la = ca.is_lowercase();
-            let lb = cb.is_lowercase();
-            if la != lb {
-                return if la {
-                    std::cmp::Ordering::Less
-                } else {
-                    std::cmp::Ordering::Greater
-                };
-            }
-            return ca.cmp(&cb);
-        }
-    }
-    a.len().cmp(&b.len())
-}
-
 fn eval_format(args: &[Value]) -> Value {
     let Some(val) = args.first() else {
         return Value::String(String::new());
@@ -412,55 +471,37 @@ fn eval_format(args: &[Value]) -> Value {
         .get(1)
         .and_then(Value::as_opt_string)
         .unwrap_or_default();
-    match style.as_str() {
-        "currency" | "usd" | "$" => {
-            if let Some(n) = val.as_f64() {
-                Value::String(format!("${}", format_with_commas(n, 0)))
-            } else {
-                Value::String(val.to_display_string())
-            }
-        }
-        "currency2" => {
-            if let Some(n) = val.as_f64() {
-                Value::String(format!("${}", format_with_commas(n, 2)))
-            } else {
-                Value::String(val.to_display_string())
-            }
-        }
-        "percent" | "%" => {
-            if let Some(n) = val.as_f64() {
+
+    if let Some(n) = val.as_f64() {
+        let formatted = match style.as_str() {
+            "currency" | "usd" | "$" => Some(format!("${}", format_with_commas(n, 0))),
+            "currency2" => Some(format!("${}", format_with_commas(n, 2))),
+            "percent" | "%" => {
                 let pct = if n.abs() <= 1.0 { n * 100.0 } else { n };
-                Value::String(format!("{pct:.1}%"))
-            } else {
-                Value::String(val.to_display_string())
+                Some(format!("{pct:.1}%"))
             }
-        }
-        "compact" => {
-            if let Some(n) = val.as_f64() {
+            "compact" => {
                 let abs = n.abs();
-                let formatted = if abs >= 1_000_000.0 {
+                Some(if abs >= 1_000_000.0 {
                     format!("{:.1}M", n / 1_000_000.0)
                 } else if abs >= 1_000.0 {
                     format!("{:.1}K", n / 1_000.0)
                 } else {
                     format_number(n)
-                };
-                Value::String(formatted)
-            } else {
-                Value::String(val.to_display_string())
+                })
             }
+            "number" | "comma" => Some(format_with_commas(n, 0)),
+            _ => None,
+        };
+        if let Some(s) = formatted {
+            return Value::String(s);
         }
-        "number" | "comma" => {
-            if let Some(n) = val.as_f64() {
-                Value::String(format_with_commas(n, 0))
-            } else {
-                Value::String(val.to_display_string())
-            }
-        }
-        template if template.contains("{}") => {
-            Value::String(template.replacen("{}", &val.to_display_string(), 1))
-        }
-        _ => Value::String(val.to_display_string()),
+    }
+
+    if style.contains("{}") {
+        Value::String(style.replacen("{}", &val.to_display_string(), 1))
+    } else {
+        Value::String(val.to_display_string())
     }
 }
 
@@ -535,7 +576,7 @@ fn matches_filter(actual: &Value, op: &str, target: &Value) -> bool {
 /// Loose equality per OpenUI Lang 1.0 (`evaluation/005-op-coerce-values`):
 /// `5 == "5"` -> true, `"" == 0` -> true, `null == 0` -> false, `null == null` -> true.
 pub fn values_equal(a: &Value, b: &Value) -> bool {
-    match (a, b) {
+    match (a.unwrap_binding(), b.unwrap_binding()) {
         (Value::Null, Value::Null) => true,
         (Value::Null, _) | (_, Value::Null) => false,
         (Value::Bool(x), Value::Bool(y)) => x == y,
@@ -556,13 +597,13 @@ pub fn values_equal(a: &Value, b: &Value) -> bool {
             let bx = if *x { 1.0 } else { 0.0 };
             (bx - y).abs() < 1e-9
         }
-        _ => a == b,
+        (x, y) => x == y,
     }
 }
 
-pub fn compare_values(a: &Value, b: &Value) -> std::cmp::Ordering {
+pub fn compare_values(a: &Value, b: &Value) -> Ordering {
     if let (Some(na), Some(nb)) = (a.as_f64(), b.as_f64()) {
-        return na.partial_cmp(&nb).unwrap_or(std::cmp::Ordering::Equal);
+        return TotalF64(na).cmp(&TotalF64(nb));
     }
     let sa = a.to_display_string().to_lowercase();
     let sb = b.to_display_string().to_lowercase();

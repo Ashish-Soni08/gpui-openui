@@ -12,6 +12,11 @@ use syn::{
 pub fn derive_openui_choice(input: TokenStream) -> TokenStream {
     let input = parse_macro_input!(input as DeriveInput);
     let enum_ident = input.ident;
+    let (impl_generics, ty_generics, where_clause) = input.generics.split_for_impl();
+
+    if let Err(err) = parse_openui_attrs(&input.attrs, AttrScope::Enum) {
+        return err.to_compile_error().into();
+    }
 
     let Data::Enum(data_enum) = input.data else {
         return syn::Error::new_spanned(
@@ -34,12 +39,17 @@ pub fn derive_openui_choice(input: TokenStream) -> TokenStream {
             .to_compile_error()
             .into();
         }
+        let v_meta = match parse_openui_attrs(&variant.attrs, AttrScope::Variant) {
+            Ok(m) => m,
+            Err(err) => return err.to_compile_error().into(),
+        };
         let v_ident = variant.ident;
-        let label =
-            extract_rename(&variant.attrs).unwrap_or_else(|| to_kebab_case(&v_ident.to_string()));
+        let label = v_meta
+            .rename
+            .unwrap_or_else(|| to_kebab_case(&v_ident.to_string()));
         labels.push(label.clone());
         match_arms.push(quote! {
-            #label => Ok(Self::#v_ident),
+            #label => ::std::result::Result::Ok(Self::#v_ident),
         });
     }
 
@@ -47,7 +57,7 @@ pub fn derive_openui_choice(input: TokenStream) -> TokenStream {
     let expected_msg = labels.join(", ");
 
     let expanded = quote! {
-        impl ::gpui_openui::OpenUIChoice for #enum_ident {
+        impl #impl_generics ::gpui_openui::OpenUIChoice for #enum_ident #ty_generics #where_clause {
             fn openui_choices() -> &'static [&'static str] {
                 &[#(#choices_list),*]
             }
@@ -55,15 +65,18 @@ pub fn derive_openui_choice(input: TokenStream) -> TokenStream {
             fn from_openui_value(value: &::gpui_openui::Value) -> ::std::result::Result<Self, ::std::string::String> {
                 let raw = value
                     .as_opt_string()
-                    .ok_or_else(|| format!("expected choice string (one of: {})", #expected_msg))?;
+                    .ok_or_else(|| ::std::format!("expected choice string (one of: {})", #expected_msg))?;
                 match raw.as_str() {
                     #(#match_arms)*
-                    other => Err(format!("invalid choice `{other}`; expected one of: {}", #expected_msg)),
+                    other => ::std::result::Result::Err(::std::format!(
+                        "invalid choice `{other}`; expected one of: {}",
+                        #expected_msg
+                    )),
                 }
             }
         }
 
-        impl ::gpui_openui::OpenUIFromValue for #enum_ident {
+        impl #impl_generics ::gpui_openui::OpenUIFromValue for #enum_ident #ty_generics #where_clause {
             fn openui_type_name() -> ::std::string::String {
                 <Self as ::gpui_openui::OpenUIChoice>::openui_type_expr()
             }
@@ -72,8 +85,12 @@ pub fn derive_openui_choice(input: TokenStream) -> TokenStream {
                 <Self as ::gpui_openui::OpenUIChoice>::openui_json_schema()
             }
 
-            fn from_openui_value(value: ::std::option::Option<&::gpui_openui::Value>) -> ::std::result::Result<Self, ::std::string::String> {
-                let v = value.ok_or_else(|| format!("missing required choice (one of: {})", #expected_msg))?;
+            fn from_openui_value(
+                value: ::std::option::Option<&::gpui_openui::Value>,
+            ) -> ::std::result::Result<Self, ::std::string::String> {
+                let v = value.ok_or_else(|| {
+                    ::std::format!("missing required choice (one of: {})", #expected_msg)
+                })?;
                 <Self as ::gpui_openui::OpenUIChoice>::from_openui_value(v)
             }
         }
@@ -83,22 +100,27 @@ pub fn derive_openui_choice(input: TokenStream) -> TokenStream {
 }
 
 /// Derive `OpenUIComponentProps` for a struct, generating:
-/// - Ordered positional `ComponentSchema` (with doc comments as descriptions)
+/// - Ordered positional `ComponentSchema` (with doc comments or `description = "..."`)
 /// - Positional JSON Schema object (`$defs` compatible)
 /// - Typed `from_element_node(&ElementNode)` decoder with defaults and optional field handling
 ///
 /// Supported attributes:
-/// - Struct-level: `#[openui(name = "CustomName", group = "MyGroup")]`
+/// - Struct-level: `#[openui(name = "CustomName", group = "MyGroup", description = "...")]`
 /// - Field-level: `#[openui(rename = "propName", reactive, default = expr)]`
 #[proc_macro_derive(OpenUIComponent, attributes(openui))]
 pub fn derive_openui_component(input: TokenStream) -> TokenStream {
     let input = parse_macro_input!(input as DeriveInput);
     let struct_ident = input.ident;
+    let (impl_generics, ty_generics, where_clause) = input.generics.split_for_impl();
     let struct_doc = extract_doc(&input.attrs);
-    let struct_meta = parse_openui_attrs(&input.attrs);
+    let struct_meta = match parse_openui_attrs(&input.attrs, AttrScope::Struct) {
+        Ok(m) => m,
+        Err(err) => return err.to_compile_error().into(),
+    };
 
     let comp_name = struct_meta.name.unwrap_or_else(|| struct_ident.to_string());
     let comp_group = struct_meta.group.unwrap_or_else(|| "Custom".to_string());
+    let comp_description = struct_meta.description.unwrap_or(struct_doc);
 
     let Data::Struct(data_struct) = input.data else {
         return syn::Error::new_spanned(
@@ -127,8 +149,12 @@ pub fn derive_openui_component(input: TokenStream) -> TokenStream {
         let f_ident = field.ident.expect("named field");
         let f_ty = field.ty;
         let f_doc = extract_doc(&field.attrs);
-        let f_meta = parse_openui_attrs(&field.attrs);
+        let f_meta = match parse_openui_attrs(&field.attrs, AttrScope::Field) {
+            Ok(m) => m,
+            Err(err) => return err.to_compile_error().into(),
+        };
         let prop_name = f_meta.rename.unwrap_or_else(|| f_ident.to_string());
+        let prop_doc = f_meta.description.unwrap_or(f_doc);
         let is_reactive = f_meta.reactive;
         let has_default = f_meta.default.is_some();
 
@@ -149,12 +175,12 @@ pub fn derive_openui_component(input: TokenStream) -> TokenStream {
             __schema = __schema.prop(__ps);
         });
 
-        let desc_insert = if f_doc.is_empty() {
+        let desc_insert = if prop_doc.is_empty() {
             quote! {}
         } else {
             quote! {
                 if let ::gpui_openui::serde_json::Value::Object(ref mut m) = __p_json {
-                    m.insert("description".into(), ::gpui_openui::serde_json::Value::String(#f_doc.into()));
+                    m.insert("description".into(), ::gpui_openui::serde_json::Value::String(#prop_doc.into()));
                 }
             }
         };
@@ -176,19 +202,19 @@ pub fn derive_openui_component(input: TokenStream) -> TokenStream {
                 #f_ident: match node.prop(#prop_name) {
                     ::std::option::Option::None | ::std::option::Option::Some(::gpui_openui::Value::Null) => (#default_expr).into(),
                     some_val => <#f_ty as ::gpui_openui::OpenUIFromValue>::from_openui_value(some_val)
-                        .map_err(|e| format!("{}.{}: {e}", #comp_name, #prop_name))?,
+                        .map_err(|e| ::std::format!("{}.{}: {e}", #comp_name, #prop_name))?,
                 },
             });
         } else {
             field_decoders.push(quote! {
                 #f_ident: <#f_ty as ::gpui_openui::OpenUIFromValue>::from_openui_value(node.prop(#prop_name))
-                    .map_err(|e| format!("{}.{}: {e}", #comp_name, #prop_name))?,
+                    .map_err(|e| ::std::format!("{}.{}: {e}", #comp_name, #prop_name))?,
             });
         }
     }
 
     let expanded = quote! {
-        impl ::gpui_openui::OpenUIComponentProps for #struct_ident {
+        impl #impl_generics ::gpui_openui::OpenUIComponentProps for #struct_ident #ty_generics #where_clause {
             fn component_name() -> &'static str {
                 #comp_name
             }
@@ -197,7 +223,7 @@ pub fn derive_openui_component(input: TokenStream) -> TokenStream {
                 let mut __schema = ::gpui_openui::ComponentSchema::new(
                     #comp_name,
                     #comp_group,
-                    #struct_doc,
+                    #comp_description,
                 );
                 #(#prop_builders)*
                 __schema
@@ -210,8 +236,8 @@ pub fn derive_openui_component(input: TokenStream) -> TokenStream {
                 #(#required_pushes)*
                 let mut __obj = ::gpui_openui::serde_json::Map::new();
                 __obj.insert("type".into(), ::gpui_openui::serde_json::Value::String("object".into()));
-                if !#struct_doc.is_empty() {
-                    __obj.insert("description".into(), ::gpui_openui::serde_json::Value::String(#struct_doc.into()));
+                if !#comp_description.is_empty() {
+                    __obj.insert("description".into(), ::gpui_openui::serde_json::Value::String(#comp_description.into()));
                 }
                 __obj.insert("properties".into(), ::gpui_openui::serde_json::Value::Object(__props_map));
                 if !__required.is_empty() {
@@ -221,7 +247,7 @@ pub fn derive_openui_component(input: TokenStream) -> TokenStream {
             }
 
             fn from_element_node(node: &::gpui_openui::ElementNode) -> ::std::result::Result<Self, ::std::string::String> {
-                Ok(Self {
+                ::std::result::Result::Ok(Self {
                     #(#field_decoders)*
                 })
             }
@@ -231,51 +257,84 @@ pub fn derive_openui_component(input: TokenStream) -> TokenStream {
     TokenStream::from(expanded)
 }
 
+#[derive(Clone, Copy)]
+enum AttrScope {
+    Struct,
+    Field,
+    Enum,
+    Variant,
+}
+
 #[derive(Default)]
 struct OpenUIAttr {
     name: Option<String>,
     group: Option<String>,
+    description: Option<String>,
     rename: Option<String>,
     reactive: bool,
     default: Option<Expr>,
 }
 
-fn parse_openui_attrs(attrs: &[Attribute]) -> OpenUIAttr {
+fn parse_openui_attrs(attrs: &[Attribute], scope: AttrScope) -> syn::Result<OpenUIAttr> {
     let mut out = OpenUIAttr::default();
     for attr in attrs {
         if !attr.path().is_ident("openui") {
             continue;
         }
         let Meta::List(list) = &attr.meta else {
-            continue;
+            return Err(syn::Error::new_spanned(
+                attr,
+                "expected #[openui(...)] attribute list",
+            ));
         };
         let parser = Punctuated::<Meta, Token![,]>::parse_terminated;
-        let Ok(metas) = parser.parse2(list.tokens.clone()) else {
-            continue;
-        };
+        let metas = parser.parse2(list.tokens.clone())?;
         for meta in metas {
-            match meta {
-                Meta::Path(p) if p.is_ident("reactive") => out.reactive = true,
-                Meta::NameValue(nv) => {
-                    if nv.path.is_ident("name") {
-                        out.name = expr_to_string(&nv.value);
-                    } else if nv.path.is_ident("group") {
-                        out.group = expr_to_string(&nv.value);
-                    } else if nv.path.is_ident("rename") {
-                        out.rename = expr_to_string(&nv.value);
-                    } else if nv.path.is_ident("default") {
-                        out.default = Some(nv.value);
-                    }
+            match (&meta, scope) {
+                (Meta::Path(p), AttrScope::Field) if p.is_ident("reactive") => {
+                    out.reactive = true;
                 }
-                _ => {}
+                (Meta::NameValue(nv), AttrScope::Struct) if nv.path.is_ident("name") => {
+                    out.name = Some(expect_string_lit(&nv.value, "name")?);
+                }
+                (Meta::NameValue(nv), AttrScope::Struct) if nv.path.is_ident("group") => {
+                    out.group = Some(expect_string_lit(&nv.value, "group")?);
+                }
+                (Meta::NameValue(nv), AttrScope::Struct | AttrScope::Field)
+                    if nv.path.is_ident("description") =>
+                {
+                    out.description = Some(expect_string_lit(&nv.value, "description")?);
+                }
+                (Meta::NameValue(nv), AttrScope::Field | AttrScope::Variant)
+                    if nv.path.is_ident("rename") =>
+                {
+                    out.rename = Some(expect_string_lit(&nv.value, "rename")?);
+                }
+                (Meta::NameValue(nv), AttrScope::Field) if nv.path.is_ident("default") => {
+                    out.default = Some(nv.value.clone());
+                }
+                _ => {
+                    return Err(syn::Error::new_spanned(
+                        meta,
+                        "unsupported or invalid #[openui(...)] attribute for this item",
+                    ));
+                }
             }
         }
     }
-    out
+    Ok(out)
 }
 
-fn extract_rename(attrs: &[Attribute]) -> Option<String> {
-    parse_openui_attrs(attrs).rename
+fn expect_string_lit(expr: &Expr, key: &str) -> syn::Result<String> {
+    if let Expr::Lit(lit) = expr
+        && let Lit::Str(s) = &lit.lit
+    {
+        return Ok(s.value());
+    }
+    Err(syn::Error::new_spanned(
+        expr,
+        format!("`#[openui({key} = ...)]` expects a string literal"),
+    ))
 }
 
 fn expr_to_string(expr: &Expr) -> Option<String> {

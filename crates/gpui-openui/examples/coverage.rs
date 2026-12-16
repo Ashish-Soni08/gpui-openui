@@ -39,8 +39,9 @@ fn main() {
         println!("  [{group}] ({g_ok}/{})", entries.len());
         for (name, ok, sig) in entries {
             let mark = if *ok { "OK" } else { "MISSING" };
-            let short_sig = if sig.len() > 74 {
-                format!("{}...", &sig[..71])
+            let short_sig = if sig.chars().count() > 74 {
+                let prefix: String = sig.chars().take(71).collect();
+                format!("{prefix}...")
             } else {
                 sig.clone()
             };
