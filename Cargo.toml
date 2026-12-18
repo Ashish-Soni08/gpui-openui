@@ -1,7 +1,7 @@
 [workspace]
 resolver = "2"
-members = ["crates/gpui-openui"]
-default-members = ["crates/gpui-openui"]
+members = ["crates/gpui-openui", "crates/gpui-openui-macros"]
+default-members = ["crates/gpui-openui", "crates/gpui-openui-macros"]
 
 [workspace.package]
 version = "0.1.0"

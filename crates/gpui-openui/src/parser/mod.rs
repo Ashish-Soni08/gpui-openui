@@ -1,4 +1,7 @@
-use std::collections::HashSet;
+mod analysis;
+mod merge;
+mod stream;
+
 use std::time::Instant;
 
 use crate::ast::{
@@ -6,6 +9,13 @@ use crate::ast::{
     QueryDecl, Statement, StatementKind, UnaryOp,
 };
 use crate::lexer::{Token, TokenKind, extract_document, tokenize};
+
+pub use analysis::{analyze_references_for_entry, collect_referenced_state_vars};
+pub use merge::{format_program, merge_programs};
+pub use stream::StreamingParser;
+
+/// Maximum recursive expression nesting depth accepted by the parser.
+pub const MAX_PARSE_DEPTH: usize = 128;
 
 /// Parse a complete or partial OpenUI Lang 1.0 document.
 pub fn parse(input: &str) -> ParseResult {
@@ -19,9 +29,9 @@ pub fn parse(input: &str) -> ParseResult {
     program.has_end_marker = extracted.has_end_marker;
 
     let errors = p.errors;
-    let incomplete = lex.unterminated_string || extracted.incomplete_fence || p.saw_incomplete;
+    let incomplete = lex.unterminated_string || p.saw_incomplete;
 
-    let (unresolved, orphaned) = analyze_references(&program);
+    let (unresolved, orphaned) = analysis::analyze_references(&program);
     let statement_count = program.statements.len();
     let parse_time_us = start.elapsed().as_micros() as u64;
 
@@ -38,162 +48,11 @@ pub fn parse(input: &str) -> ParseResult {
     }
 }
 
-/// Incremental streaming parser for OpenUI Lang 1.0.
-#[derive(Debug, Clone, Default)]
-pub struct StreamingParser {
-    buffer: String,
-    chunk_count: usize,
-    finished: bool,
-    last_result: ParseResult,
-}
-
-impl StreamingParser {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    pub fn push(&mut self, chunk: &str) -> &ParseResult {
-        if !chunk.is_empty() {
-            self.buffer.push_str(chunk);
-            self.chunk_count += 1;
-            self.last_result = parse(&self.buffer);
-            if !self.finished && self.last_result.program.has_end_marker {
-                self.finished = true;
-            }
-        }
-        &self.last_result
-    }
-
-    pub fn set_source(&mut self, source: &str) -> &ParseResult {
-        self.buffer.clear();
-        self.buffer.push_str(source);
-        self.chunk_count = 1;
-        self.finished = false;
-        self.last_result = parse(&self.buffer);
-        &self.last_result
-    }
-
-    pub fn apply_patch(&mut self, patch_source: &str) -> &ParseResult {
-        let patch = parse(patch_source);
-        let merged = merge_programs(&self.last_result.program, &patch.program);
-        let (unresolved, orphaned) = analyze_references(&merged);
-        let statement_count = merged.statements.len();
-        self.last_result = ParseResult {
-            program: merged,
-            meta: ParseMeta {
-                errors: patch.meta.errors,
-                unresolved,
-                orphaned,
-                incomplete: false,
-                statement_count,
-                parse_time_us: patch.meta.parse_time_us,
-            },
-        };
-        &self.last_result
-    }
-
-    /// Mark the stream as complete and run a final parse pass (preserving `incomplete` if syntax
-    /// itself is genuinely truncated at EOF, e.g. an unclosed string literal).
-    pub fn finish(&mut self) -> &ParseResult {
-        self.finished = true;
-        self.last_result = parse(&self.buffer);
-        &self.last_result
-    }
-
-    pub fn reset(&mut self) {
-        self.buffer.clear();
-        self.chunk_count = 0;
-        self.finished = false;
-        self.last_result = ParseResult::default();
-    }
-
-    pub fn buffer(&self) -> &str {
-        &self.buffer
-    }
-
-    pub fn chunk_count(&self) -> usize {
-        self.chunk_count
-    }
-
-    pub fn is_finished(&self) -> bool {
-        self.finished
-    }
-
-    pub fn result(&self) -> &ParseResult {
-        &self.last_result
-    }
-}
-
-/// Merge an incremental patch program onto a base program (OpenUI Lang 1.0 editing semantics):
-/// - Existing statements reassigned in `patch` are replaced in place (preserving declaration order).
-/// - Statements assigned to `null` (including `$state = null`) are deleted.
-/// - When `root` exists, unreachable non-state statements are garbage-collected.
-/// - When `root` does NOT exist, no garbage collection runs (per `editing/006-no-root-statement-no-gc`).
-pub fn merge_programs(base: &Program, patch: &Program) -> Program {
-    let mut merged = base.clone();
-
-    for name in &patch.order {
-        let Some(stmt) = patch.statements.get(name) else {
-            continue;
-        };
-        if matches!(stmt.expr, Expr::Null) {
-            merged.statements.shift_remove(name);
-            merged.order.retain(|n| n != name);
-            merged.queries.shift_remove(name);
-            merged.mutations.shift_remove(name);
-            if let Some(raw_state) = name.strip_prefix('$') {
-                merged.state_declarations.shift_remove(raw_state);
-            }
-        } else {
-            merged.statements.insert(name.clone(), stmt.clone());
-            if !merged.order.contains(name) {
-                merged.order.push(name.clone());
-            }
-            if let Some(raw_state) = name.strip_prefix('$')
-                && let Some(expr) = patch.state_declarations.get(raw_state)
-            {
-                merged
-                    .state_declarations
-                    .insert(raw_state.to_string(), expr.clone());
-            }
-            if let Some(q) = patch.queries.get(name) {
-                merged.queries.insert(name.clone(), q.clone());
-            } else {
-                merged.queries.shift_remove(name);
-            }
-            if let Some(m) = patch.mutations.get(name) {
-                merged.mutations.insert(name.clone(), m.clone());
-            } else {
-                merged.mutations.shift_remove(name);
-            }
-        }
-    }
-
-    if merged.statements.contains_key("root") {
-        let reachable = collect_reachable(&merged, "root");
-        let to_remove: Vec<String> = merged
-            .order
-            .iter()
-            .filter(|k| {
-                !k.starts_with('$')
-                    && !reachable.contains(*k)
-                    && !merged.queries.contains_key(*k)
-                    && !merged.mutations.contains_key(*k)
-            })
-            .cloned()
-            .collect();
-        for key in to_remove {
-            merged.statements.shift_remove(&key);
-            merged.order.retain(|n| n != &key);
-        }
-    }
-
-    merged
-}
-
 struct Parser<'a> {
     tokens: &'a [Token],
     pos: usize,
+    depth: usize,
+    depth_exceeded: bool,
     errors: Vec<ParseError>,
     saw_incomplete: bool,
 }
@@ -203,6 +62,8 @@ impl<'a> Parser<'a> {
         Self {
             tokens,
             pos: 0,
+            depth: 0,
+            depth_exceeded: false,
             errors: Vec::new(),
             saw_incomplete: false,
         }
@@ -257,6 +118,29 @@ impl<'a> Parser<'a> {
         )
     }
 
+    fn enter_depth(&mut self) -> bool {
+        if self.depth >= MAX_PARSE_DEPTH {
+            if !self.depth_exceeded {
+                self.depth_exceeded = true;
+                let line = self.peek().map(|t| t.line);
+                self.errors.push(ParseError::simple(
+                    ErrorCode::SyntaxError,
+                    format!("Maximum expression nesting depth ({MAX_PARSE_DEPTH}) exceeded"),
+                    None,
+                    line,
+                ));
+            }
+            self.skip_to_next_line();
+            return false;
+        }
+        self.depth += 1;
+        true
+    }
+
+    fn leave_depth(&mut self) {
+        self.depth = self.depth.saturating_sub(1);
+    }
+
     fn parse_program(&mut self) -> Program {
         let mut program = Program::default();
 
@@ -298,11 +182,13 @@ impl<'a> Parser<'a> {
 
             let prev_incomplete = self.saw_incomplete;
             self.saw_incomplete = false;
+            self.depth = 0;
+            self.depth_exceeded = false;
             let expr = self.parse_expr(0);
             let stmt_incomplete = self.saw_incomplete;
             self.saw_incomplete = prev_incomplete || stmt_incomplete;
 
-            // Per evaluation/012-kind-query-dollar-name: `$items = Query(...)` is a Query, NOT a `$state` declaration!
+            // Per evaluation/012-kind-query-dollar-name: `$items = Query(...)` is a Query, NOT `$state`.
             let is_query = matches!(&expr, Expr::ComponentCall { name, .. } if name == "Query");
             let is_mutation =
                 matches!(&expr, Expr::ComponentCall { name, .. } if name == "Mutation");
@@ -317,6 +203,13 @@ impl<'a> Parser<'a> {
             } else {
                 classify_expr(&expr)
             };
+
+            // Clear any prior classification for `id` so last-definition-wins leaves no stale metadata.
+            program.queries.shift_remove(&id);
+            program.mutations.shift_remove(&id);
+            if let Some(raw_name) = id.strip_prefix('$') {
+                program.state_declarations.shift_remove(raw_name);
+            }
 
             if is_state {
                 let raw_name = id.trim_start_matches('$').to_string();
@@ -353,11 +246,7 @@ impl<'a> Parser<'a> {
                 incomplete: stmt_incomplete,
             };
 
-            let existed = program.statements.contains_key(&id);
-            program.statements.insert(id.clone(), stmt);
-            if !existed {
-                program.order.push(id);
-            }
+            program.statements.insert(id, stmt);
 
             if matches!(self.peek_kind(), Some(TokenKind::Newline)) {
                 self.pos += 1;
@@ -378,9 +267,15 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_expr(&mut self, min_prec: u8) -> Expr {
+        if !self.enter_depth() {
+            return Expr::Null;
+        }
         let mut lhs = self.parse_unary();
 
         loop {
+            if self.depth_exceeded {
+                break;
+            }
             let saved = self.pos;
             if matches!(self.peek_kind(), Some(TokenKind::Newline)) {
                 self.skip_newlines();
@@ -401,7 +296,6 @@ impl<'a> Parser<'a> {
                 }
             }
 
-            // Ternary operator
             if min_prec <= 1 && matches!(self.peek_kind(), Some(TokenKind::Question)) {
                 self.pos += 1;
                 self.skip_newlines();
@@ -457,6 +351,7 @@ impl<'a> Parser<'a> {
             };
         }
 
+        self.leave_depth();
         lhs
     }
 
@@ -480,7 +375,10 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_unary(&mut self) -> Expr {
-        match self.peek_kind() {
+        if !self.enter_depth() {
+            return Expr::Null;
+        }
+        let expr = match self.peek_kind() {
             Some(TokenKind::Bang) => {
                 self.pos += 1;
                 let operand = self.parse_unary();
@@ -503,13 +401,18 @@ impl<'a> Parser<'a> {
                 }
             }
             _ => self.parse_postfix(),
-        }
+        };
+        self.leave_depth();
+        expr
     }
 
     fn parse_postfix(&mut self) -> Expr {
         let mut expr = self.parse_primary();
 
         loop {
+            if self.depth_exceeded {
+                break;
+            }
             match self.peek_kind() {
                 Some(TokenKind::Dot) => {
                     self.pos += 1;
@@ -549,7 +452,6 @@ impl<'a> Parser<'a> {
                     }
                 }
                 Some(TokenKind::LBracket) => {
-                    // Bracket index access: `rows[1]`, `o["k"]`, `m[1][0]`
                     self.pos += 1;
                     self.skip_newlines();
                     let index = if self.peek().is_none() || self.at_statement_start() {
@@ -606,7 +508,7 @@ impl<'a> Parser<'a> {
             TokenKind::AtIdent(name) => {
                 self.pos += 1;
                 let args = if matches!(self.peek_kind(), Some(TokenKind::LParen)) {
-                    self.parse_arg_list()
+                    self.parse_delimited_list(TokenKind::RParen)
                 } else {
                     self.saw_incomplete = true;
                     Vec::new()
@@ -616,7 +518,7 @@ impl<'a> Parser<'a> {
             TokenKind::Ident(name) => {
                 self.pos += 1;
                 if matches!(self.peek_kind(), Some(TokenKind::LParen)) {
-                    let args = self.parse_arg_list();
+                    let args = self.parse_delimited_list(TokenKind::RParen);
                     Expr::ComponentCall { name, args }
                 } else {
                     Expr::Ref(name)
@@ -634,7 +536,7 @@ impl<'a> Parser<'a> {
                 }
                 inner
             }
-            TokenKind::LBracket => self.parse_array(),
+            TokenKind::LBracket => Expr::Array(self.parse_delimited_list(TokenKind::RBracket)),
             TokenKind::LBrace => self.parse_object(),
             _ => {
                 self.errors.push(ParseError::simple(
@@ -649,57 +551,21 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn parse_arg_list(&mut self) -> Vec<Expr> {
-        self.pos += 1;
-        let mut args = Vec::new();
-
-        loop {
-            self.skip_newlines();
-            match self.peek_kind() {
-                None => {
-                    self.saw_incomplete = true;
-                    break;
-                }
-                Some(TokenKind::RParen) => {
-                    self.pos += 1;
-                    break;
-                }
-                _ => {
-                    if self.at_statement_start() {
-                        self.saw_incomplete = true;
-                        break;
-                    }
-                    args.push(self.parse_expr(0));
-                    self.skip_newlines();
-                    if matches!(self.peek_kind(), Some(TokenKind::Comma)) {
-                        self.pos += 1;
-                    } else if matches!(self.peek_kind(), Some(TokenKind::RParen)) {
-                        self.pos += 1;
-                        break;
-                    } else if self.peek().is_none() || self.at_statement_start() {
-                        self.saw_incomplete = true;
-                        break;
-                    }
-                    // Otherwise allow comma-less recovery to next arg (per grammar/008).
-                }
-            }
-        }
-
-        args
-    }
-
-    fn parse_array(&mut self) -> Expr {
+    fn parse_delimited_list(&mut self, closing: TokenKind) -> Vec<Expr> {
         self.pos += 1;
         let mut items = Vec::new();
 
         loop {
+            if self.depth_exceeded {
+                break;
+            }
             self.skip_newlines();
             match self.peek_kind() {
                 None => {
                     self.saw_incomplete = true;
                     break;
                 }
-                Some(TokenKind::RBracket) => {
+                Some(k) if k == &closing => {
                     self.pos += 1;
                     break;
                 }
@@ -708,23 +574,26 @@ impl<'a> Parser<'a> {
                         self.saw_incomplete = true;
                         break;
                     }
+                    let before = self.pos;
                     items.push(self.parse_expr(0));
+                    if self.pos == before {
+                        self.advance();
+                    }
                     self.skip_newlines();
                     if matches!(self.peek_kind(), Some(TokenKind::Comma)) {
                         self.pos += 1;
-                    } else if matches!(self.peek_kind(), Some(TokenKind::RBracket)) {
+                    } else if self.peek_kind() == Some(&closing) {
                         self.pos += 1;
                         break;
                     } else if self.peek().is_none() || self.at_statement_start() {
                         self.saw_incomplete = true;
                         break;
                     }
-                    // Comma-less adjacent element recovery (per grammar/008 `[Table(...) Text("end"),]`).
                 }
             }
         }
 
-        Expr::Array(items)
+        items
     }
 
     fn parse_object(&mut self) -> Expr {
@@ -732,6 +601,9 @@ impl<'a> Parser<'a> {
         let mut entries = Vec::new();
 
         loop {
+            if self.depth_exceeded {
+                break;
+            }
             self.skip_newlines();
             let key = match self.peek_kind().cloned() {
                 None => {
@@ -806,244 +678,5 @@ fn classify_expr(expr: &Expr) -> StatementKind {
         Expr::ComponentCall { name, .. } if name == "Mutation" => StatementKind::Mutation,
         Expr::ComponentCall { name, .. } if name != "Action" => StatementKind::Component,
         _ => StatementKind::Value,
-    }
-}
-
-/// Analyze unresolved references and orphaned statements for a given entry statement.
-pub fn analyze_references_for_entry(
-    program: &Program,
-    entry: Option<&str>,
-) -> (Vec<String>, Vec<String>) {
-    let mut unresolved = Vec::new();
-    let mut unresolved_seen = HashSet::new();
-
-    for stmt in program.statements.values() {
-        let mut loop_vars = HashSet::new();
-        collect_unresolved(
-            &stmt.expr,
-            program,
-            &mut loop_vars,
-            &mut unresolved,
-            &mut unresolved_seen,
-        );
-    }
-
-    let orphaned = if let Some(entry_id) = entry {
-        let reachable = collect_reachable(program, entry_id);
-        program
-            .order
-            .iter()
-            .filter(|k| {
-                *k != entry_id
-                    && !k.starts_with('$')
-                    && !reachable.contains(*k)
-                    && !program.queries.contains_key(*k)
-                    && !program.mutations.contains_key(*k)
-            })
-            .cloned()
-            .collect()
-    } else {
-        Vec::new()
-    };
-
-    (unresolved, orphaned)
-}
-
-fn analyze_references(program: &Program) -> (Vec<String>, Vec<String>) {
-    let entry = if program.statements.contains_key("root") {
-        Some("root")
-    } else {
-        None
-    };
-    analyze_references_for_entry(program, entry)
-}
-
-fn collect_unresolved(
-    expr: &Expr,
-    program: &Program,
-    loop_vars: &mut HashSet<String>,
-    out: &mut Vec<String>,
-    seen: &mut HashSet<String>,
-) {
-    match expr {
-        Expr::Ref(name) => {
-            if !loop_vars.contains(name)
-                && !program.statements.contains_key(name)
-                && seen.insert(name.clone())
-            {
-                out.push(name.clone());
-            }
-        }
-        Expr::Array(items) => {
-            for item in items {
-                collect_unresolved(item, program, loop_vars, out, seen);
-            }
-        }
-        Expr::Object(entries) => {
-            for (_, v) in entries {
-                collect_unresolved(v, program, loop_vars, out, seen);
-            }
-        }
-        Expr::ComponentCall { args, .. } => {
-            for a in args {
-                collect_unresolved(a, program, loop_vars, out, seen);
-            }
-        }
-        Expr::AtCall { name, args } => {
-            if name == "Each" && args.len() >= 3 {
-                collect_unresolved(&args[0], program, loop_vars, out, seen);
-                let inserted = if let Expr::String(var) = &args[1] {
-                    loop_vars.insert(var.clone());
-                    Some(var.clone())
-                } else {
-                    None
-                };
-                collect_unresolved(&args[2], program, loop_vars, out, seen);
-                if let Some(v) = inserted {
-                    loop_vars.remove(&v);
-                }
-            } else {
-                for a in args {
-                    collect_unresolved(a, program, loop_vars, out, seen);
-                }
-            }
-        }
-        Expr::Member { object, .. } => {
-            collect_unresolved(object, program, loop_vars, out, seen);
-        }
-        Expr::Index { object, index } => {
-            collect_unresolved(object, program, loop_vars, out, seen);
-            collect_unresolved(index, program, loop_vars, out, seen);
-        }
-        Expr::Unary { operand, .. } => {
-            collect_unresolved(operand, program, loop_vars, out, seen);
-        }
-        Expr::Binary { left, right, .. } => {
-            collect_unresolved(left, program, loop_vars, out, seen);
-            collect_unresolved(right, program, loop_vars, out, seen);
-        }
-        Expr::Ternary {
-            condition,
-            then_branch,
-            else_branch,
-        } => {
-            collect_unresolved(condition, program, loop_vars, out, seen);
-            collect_unresolved(then_branch, program, loop_vars, out, seen);
-            collect_unresolved(else_branch, program, loop_vars, out, seen);
-        }
-        Expr::Null | Expr::Bool(_) | Expr::Number(_) | Expr::String(_) | Expr::StateRef(_) => {}
-    }
-}
-
-/// Collect all `$variable` names referenced anywhere in a `Program` (for auto-declaration).
-pub fn collect_referenced_state_vars(program: &Program) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut seen = HashSet::new();
-    for stmt in program.statements.values() {
-        collect_state_vars_expr(&stmt.expr, program, &mut out, &mut seen);
-    }
-    out
-}
-
-fn collect_state_vars_expr(
-    expr: &Expr,
-    program: &Program,
-    out: &mut Vec<String>,
-    seen: &mut HashSet<String>,
-) {
-    match expr {
-        Expr::StateRef(name) => {
-            let full = format!("${name}");
-            // Do not auto-declare a `$query` or `$mutation` as state.
-            if !program.queries.contains_key(&full)
-                && !program.mutations.contains_key(&full)
-                && seen.insert(name.clone())
-            {
-                out.push(name.clone());
-            }
-        }
-        Expr::Array(items) => items
-            .iter()
-            .for_each(|i| collect_state_vars_expr(i, program, out, seen)),
-        Expr::Object(entries) => entries
-            .iter()
-            .for_each(|(_, v)| collect_state_vars_expr(v, program, out, seen)),
-        Expr::ComponentCall { args, .. } | Expr::AtCall { args, .. } => args
-            .iter()
-            .for_each(|a| collect_state_vars_expr(a, program, out, seen)),
-        Expr::Member { object, .. } => collect_state_vars_expr(object, program, out, seen),
-        Expr::Index { object, index } => {
-            collect_state_vars_expr(object, program, out, seen);
-            collect_state_vars_expr(index, program, out, seen);
-        }
-        Expr::Unary { operand, .. } => collect_state_vars_expr(operand, program, out, seen),
-        Expr::Binary { left, right, .. } => {
-            collect_state_vars_expr(left, program, out, seen);
-            collect_state_vars_expr(right, program, out, seen);
-        }
-        Expr::Ternary {
-            condition,
-            then_branch,
-            else_branch,
-        } => {
-            collect_state_vars_expr(condition, program, out, seen);
-            collect_state_vars_expr(then_branch, program, out, seen);
-            collect_state_vars_expr(else_branch, program, out, seen);
-        }
-        Expr::Null | Expr::Bool(_) | Expr::Number(_) | Expr::String(_) | Expr::Ref(_) => {}
-    }
-}
-
-fn collect_reachable(program: &Program, entry: &str) -> HashSet<String> {
-    let mut visited = HashSet::new();
-    let mut stack = vec![entry.to_string()];
-
-    while let Some(id) = stack.pop() {
-        if !visited.insert(id.clone()) {
-            continue;
-        }
-        if let Some(stmt) = program.statements.get(&id) {
-            let mut refs = Vec::new();
-            collect_refs(&stmt.expr, &mut refs);
-            for r in refs {
-                if !visited.contains(&r) {
-                    stack.push(r);
-                }
-            }
-        }
-    }
-
-    visited
-}
-
-fn collect_refs(expr: &Expr, out: &mut Vec<String>) {
-    match expr {
-        Expr::Ref(name) => out.push(name.clone()),
-        Expr::StateRef(name) => out.push(format!("${name}")),
-        Expr::Array(items) => items.iter().for_each(|i| collect_refs(i, out)),
-        Expr::Object(entries) => entries.iter().for_each(|(_, v)| collect_refs(v, out)),
-        Expr::ComponentCall { args, .. } | Expr::AtCall { args, .. } => {
-            args.iter().for_each(|a| collect_refs(a, out));
-        }
-        Expr::Member { object, .. } => collect_refs(object, out),
-        Expr::Index { object, index } => {
-            collect_refs(object, out);
-            collect_refs(index, out);
-        }
-        Expr::Unary { operand, .. } => collect_refs(operand, out),
-        Expr::Binary { left, right, .. } => {
-            collect_refs(left, out);
-            collect_refs(right, out);
-        }
-        Expr::Ternary {
-            condition,
-            then_branch,
-            else_branch,
-        } => {
-            collect_refs(condition, out);
-            collect_refs(then_branch, out);
-            collect_refs(else_branch, out);
-        }
-        Expr::Null | Expr::Bool(_) | Expr::Number(_) | Expr::String(_) => {}
     }
 }

@@ -1,3 +1,4 @@
+use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -11,6 +12,8 @@ use crate::registry::{ComponentRegistry, InteractionCallbacks, RenderContext};
 use crate::runtime::{EvalResult, StateStore, ToolProvider, evaluate_program, execute_action_plan};
 use crate::theme::Theme;
 use crate::value::{ActionEvent, ActionPlan, Value};
+
+const MAX_ACTION_LOG_LEN: usize = 50;
 
 /// Internal UI interaction messages dispatched from rendered GPUI components back to `OpenUIRenderer`.
 enum UiInteraction {
@@ -27,6 +30,14 @@ enum UiInteraction {
         form_name: Option<String>,
         field: String,
         value: Value,
+        component_type: &'static str,
+    },
+    UpdateField {
+        state_key: Option<String>,
+        form_name: Option<String>,
+        field_name: Option<String>,
+        value: Value,
+        component_type: &'static str,
     },
 }
 
@@ -46,7 +57,8 @@ pub struct OpenUIRenderer {
     stream_elapsed_secs: f64,
     is_streaming: bool,
     token_count: usize,
-    action_log: Vec<ActionEvent>,
+    action_log: VecDeque<ActionEvent>,
+    empty_state_message: String,
     on_host_action: Option<HostActionCallback>,
     callbacks: InteractionCallbacks,
     _tx: Sender<UiInteraction>,
@@ -57,7 +69,6 @@ impl OpenUIRenderer {
     pub fn new(registry: ComponentRegistry, theme: Theme, cx: &mut Context<Self>) -> Self {
         let (tx, rx) = async_channel::unbounded::<UiInteraction>();
 
-        // Drain UI interactions asynchronously on the GPUI foreground thread and trigger re-renders.
         cx.spawn(async move |this, cx| {
             while let Ok(interaction) = rx.recv().await {
                 let updated = this.update(cx, |renderer, cx| {
@@ -73,6 +84,7 @@ impl OpenUIRenderer {
         let tx_action = tx.clone();
         let tx_state = tx.clone();
         let tx_form = tx.clone();
+        let tx_field = tx.clone();
 
         let callbacks = InteractionCallbacks {
             on_action: Arc::new(move |trigger_label, form_name, plan| {
@@ -90,8 +102,20 @@ impl OpenUIRenderer {
                     form_name,
                     field,
                     value,
+                    component_type: "input",
                 });
             }),
+            on_field_update: Arc::new(
+                move |state_key, form_name, field_name, value, component_type| {
+                    let _ = tx_field.try_send(UiInteraction::UpdateField {
+                        state_key,
+                        form_name,
+                        field_name,
+                        value,
+                        component_type,
+                    });
+                },
+            ),
         };
 
         Self {
@@ -106,7 +130,9 @@ impl OpenUIRenderer {
             stream_elapsed_secs: 0.0,
             is_streaming: false,
             token_count: 0,
-            action_log: Vec::new(),
+            action_log: VecDeque::new(),
+            empty_state_message: "Push OpenUI Lang 1.0 chunks or call set_source() to render."
+                .into(),
             on_host_action: None,
             callbacks,
             _tx: tx,
@@ -115,6 +141,10 @@ impl OpenUIRenderer {
 
     pub fn with_builtins(theme: Theme, cx: &mut Context<Self>) -> Self {
         Self::new(ComponentRegistry::with_builtins(), theme, cx)
+    }
+
+    pub fn set_empty_state_message(&mut self, message: impl Into<String>) {
+        self.empty_state_message = message.into();
     }
 
     pub fn set_on_action<F>(&mut self, cb: F)
@@ -160,14 +190,15 @@ impl OpenUIRenderer {
         cx.notify();
     }
 
-    /// Replace the document with a full OpenUI Lang 1.0 program and evaluate immediately.
+    /// Replace the document with a full OpenUI Lang 1.0 program and evaluate immediately (single parse).
     pub fn set_source(&mut self, source: &str, cx: &mut Context<Self>) {
         self.store.clear();
         self.action_log.clear();
         self.is_streaming = false;
+        self.stream_started_at = None;
+        self.stream_elapsed_secs = 0.0;
         self.token_count = source.split_whitespace().count();
         self.parser.set_source(source);
-        self.parser.finish();
         self.reevaluate();
         cx.notify();
     }
@@ -226,7 +257,7 @@ impl OpenUIRenderer {
         self.store.all_state()
     }
 
-    pub fn action_log(&self) -> &[ActionEvent] {
+    pub fn action_log(&self) -> &VecDeque<ActionEvent> {
         &self.action_log
     }
 
@@ -251,7 +282,7 @@ impl OpenUIRenderer {
     }
 
     pub fn throughput_chunks_per_sec(&self) -> f64 {
-        if self.token_count == 0 {
+        if self.token_count == 0 || self.stream_elapsed_secs <= 0.0 {
             0.0
         } else {
             self.token_count as f64 / self.stream_elapsed_secs.max(0.001)
@@ -289,9 +320,9 @@ impl OpenUIRenderer {
                     if let Some(cb) = &self.on_host_action {
                         cb(&ev);
                     }
-                    self.action_log.push(ev);
-                    if self.action_log.len() > 50 {
-                        self.action_log.remove(0);
+                    self.action_log.push_back(ev);
+                    if self.action_log.len() > MAX_ACTION_LOG_LEN {
+                        self.action_log.pop_front();
                     }
                 }
                 self.reevaluate();
@@ -306,9 +337,35 @@ impl OpenUIRenderer {
                 form_name,
                 field,
                 value,
+                component_type,
             } => {
-                self.store
-                    .set_form_field(form_name.as_deref(), &field, value);
+                self.store.set_form_field_typed(
+                    form_name.as_deref(),
+                    &field,
+                    value,
+                    component_type,
+                );
+                self.reevaluate();
+                cx.notify();
+            }
+            UiInteraction::UpdateField {
+                state_key,
+                form_name,
+                field_name,
+                value,
+                component_type,
+            } => {
+                if let Some(key) = state_key {
+                    self.store.set(&key, value.clone());
+                }
+                if let Some(field) = field_name {
+                    self.store.set_form_field_typed(
+                        form_name.as_deref(),
+                        &field,
+                        value,
+                        component_type,
+                    );
+                }
                 self.reevaluate();
                 cx.notify();
             }
@@ -348,7 +405,7 @@ impl Render for OpenUIRenderer {
                     div()
                         .text_size(px(12.5))
                         .text_color(t.text_muted)
-                        .child("Select a preset above or enter a prompt below to render native GPUI components live."),
+                        .child(self.empty_state_message.clone()),
                 )
                 .into_any_element();
         };
@@ -360,6 +417,7 @@ impl Render for OpenUIRenderer {
             callbacks: &self.callbacks,
             form_name: None,
             depth: 0,
+            id_path: 0x517c_c1b7_2722_0a95,
         };
 
         let rendered_tree = self.registry.render_element(root, window, &ctx);

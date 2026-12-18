@@ -1,12 +1,18 @@
 use std::collections::HashMap;
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
-use gpui::{AnyElement, Window};
+use gpui::{AnyElement, ElementId, SharedString, Window};
 use indexmap::IndexMap;
 
 use crate::functions::FunctionRegistry;
 use crate::theme::Theme;
 use crate::value::{ActionPlan, ElementNode, Value};
+
+/// Atomic field update callback: `(state_key, form_name, field_name, value, component_type)`.
+pub type FieldUpdateCallback =
+    Arc<dyn Fn(Option<String>, Option<String>, Option<String>, Value, &'static str) + Send + Sync>;
 
 /// Host-provided action/state mutation dispatcher passed to component renderers.
 #[derive(Clone)]
@@ -14,6 +20,7 @@ pub struct InteractionCallbacks {
     pub on_action: Arc<dyn Fn(String, Option<String>, ActionPlan) + Send + Sync>,
     pub on_state_change: Arc<dyn Fn(String, Value) + Send + Sync>,
     pub on_form_field: Arc<dyn Fn(Option<String>, String, Value) + Send + Sync>,
+    pub on_field_update: FieldUpdateCallback,
 }
 
 /// Context passed into every native GPUI component renderer.
@@ -24,25 +31,65 @@ pub struct RenderContext<'a> {
     pub callbacks: &'a InteractionCallbacks,
     pub form_name: Option<String>,
     pub depth: usize,
+    pub id_path: u64,
 }
 
 impl<'a> RenderContext<'a> {
-    pub fn render_child(&self, node: &ElementNode, window: &mut Window) -> AnyElement {
-        if self.depth > 32 {
-            return crate::components::render_fallback_element(node, self);
+    /// Derive a deterministic `ElementId` from the component tree path + local slot,
+    /// preserving GPUI scroll, hover, and focus continuity across re-renders.
+    pub fn element_id(&self, prefix: &str, local_slot: usize) -> ElementId {
+        let mut h = DefaultHasher::new();
+        self.id_path.hash(&mut h);
+        prefix.hash(&mut h);
+        local_slot.hash(&mut h);
+        ElementId::Name(SharedString::from(format!(
+            "oui-{prefix}-{:016x}",
+            h.finish()
+        )))
+    }
+
+    /// Derive a child `RenderContext` with a deterministic path hash for `(slot, node)`.
+    pub fn child_context(&self, slot: usize, node: &ElementNode) -> RenderContext<'a> {
+        let mut h = DefaultHasher::new();
+        self.id_path.hash(&mut h);
+        slot.hash(&mut h);
+        node.component.hash(&mut h);
+        if let Some(id) = &node.id {
+            id.hash(&mut h);
         }
-        let child_ctx = RenderContext {
+        RenderContext {
             registry: self.registry,
             theme: self.theme,
             state: self.state,
             callbacks: self.callbacks,
             form_name: self.form_name.clone(),
             depth: self.depth + 1,
-        };
+            id_path: h.finish(),
+        }
+    }
+
+    pub fn render_child(&self, node: &ElementNode, window: &mut Window) -> AnyElement {
+        self.render_child_at(node, 0, window)
+    }
+
+    pub fn render_child_at(
+        &self,
+        node: &ElementNode,
+        slot: usize,
+        window: &mut Window,
+    ) -> AnyElement {
+        if self.depth > 32 {
+            return crate::components::render_fallback_element(node, self);
+        }
+        let child_ctx = self.child_context(slot, node);
         self.registry.render_element(node, window, &child_ctx)
     }
 
     pub fn with_form(&self, form_name: String) -> RenderContext<'a> {
+        let mut h = DefaultHasher::new();
+        self.id_path.hash(&mut h);
+        "form".hash(&mut h);
+        form_name.hash(&mut h);
         RenderContext {
             registry: self.registry,
             theme: self.theme,
@@ -50,6 +97,7 @@ impl<'a> RenderContext<'a> {
             callbacks: self.callbacks,
             form_name: Some(form_name),
             depth: self.depth + 1,
+            id_path: h.finish(),
         }
     }
 
@@ -236,7 +284,7 @@ impl ComponentRegistry {
         }
     }
 
-    /// Create a registry pre-populated with all 28+ built-in native GPUI components.
+    /// Create a registry pre-populated with all 82 standard OpenUI components plus ergonomic aliases.
     pub fn with_builtins() -> Self {
         let mut reg = Self::empty("Stack");
         crate::components::register_builtin_components(&mut reg);
@@ -272,7 +320,7 @@ impl ComponentRegistry {
             schema,
             move |node, window, ctx| match T::from_element_node(node) {
                 Ok(props) => renderer(props, window, ctx),
-                Err(_) => crate::components::render_fallback_element(node, ctx),
+                Err(err) => crate::components::render_fallback_with_error(node, Some(&err), ctx),
             },
         );
     }

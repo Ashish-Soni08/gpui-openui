@@ -85,10 +85,14 @@ impl OpenUIFromValue for i64 {
         json!({ "type": "integer" })
     }
     fn from_openui_value(value: Option<&Value>) -> Result<Self, String> {
-        value
+        let n = value
             .and_then(Value::as_f64)
-            .map(|n| n as i64)
-            .ok_or_else(|| "expected integer".into())
+            .ok_or_else(|| "expected integer".to_string())?;
+        if !n.is_finite() || n.fract() != 0.0 || n < (i64::MIN as f64) || n >= 9223372036854775808.0
+        {
+            return Err(format!("expected finite integer, got {n}"));
+        }
+        Ok(n as i64)
     }
 }
 
@@ -100,11 +104,13 @@ impl OpenUIFromValue for usize {
         json!({ "type": "integer" })
     }
     fn from_openui_value(value: Option<&Value>) -> Result<Self, String> {
-        value
+        let n = value
             .and_then(Value::as_f64)
-            .filter(|n| *n >= 0.0)
-            .map(|n| n as usize)
-            .ok_or_else(|| "expected non-negative integer".into())
+            .ok_or_else(|| "expected non-negative integer".to_string())?;
+        if !n.is_finite() || n.fract() != 0.0 || n < 0.0 || n >= (usize::MAX as f64) {
+            return Err(format!("expected finite non-negative integer, got {n}"));
+        }
+        Ok(n as usize)
     }
 }
 

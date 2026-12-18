@@ -5,9 +5,8 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Program {
     /// Ordered statement map; duplicate definitions follow "last definition wins".
+    /// `IndexMap` natively preserves insertion order.
     pub statements: IndexMap<String, Statement>,
-    /// Preserved declaration order of statement names.
-    pub order: Vec<String>,
     /// Declared `$variable` statements (`$name = expr`).
     pub state_declarations: IndexMap<String, Expr>,
     /// `Query(...)` statements indexed by statement name.
@@ -18,6 +17,13 @@ pub struct Program {
     pub host_context: Option<serde_json::Value>,
     /// Whether `]]>openui:end` was observed in the stored message.
     pub has_end_marker: bool,
+}
+
+impl Program {
+    /// Preserved declaration order of statement names.
+    pub fn statement_order(&self) -> Vec<String> {
+        self.statements.keys().cloned().collect()
+    }
 }
 
 /// A single top-level assignment statement (`id = Expr` or `$var = Expr`).
@@ -56,7 +62,7 @@ pub struct MutationDecl {
 }
 
 /// OpenUI Lang 1.0 expression AST.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum Expr {
     Null,
     Bool(bool),
@@ -107,13 +113,61 @@ pub enum Expr {
     },
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+impl Expr {
+    /// Visit each immediate child expression of this AST node in evaluation order.
+    pub fn for_each_child(&self, mut f: impl FnMut(&Expr)) {
+        match self {
+            Expr::Null
+            | Expr::Bool(_)
+            | Expr::Number(_)
+            | Expr::String(_)
+            | Expr::Ref(_)
+            | Expr::StateRef(_) => {}
+            Expr::Array(items) => {
+                for item in items {
+                    f(item);
+                }
+            }
+            Expr::Object(entries) => {
+                for (_, val) in entries {
+                    f(val);
+                }
+            }
+            Expr::ComponentCall { args, .. } | Expr::AtCall { args, .. } => {
+                for arg in args {
+                    f(arg);
+                }
+            }
+            Expr::Member { object, .. } => f(object),
+            Expr::Index { object, index } => {
+                f(object);
+                f(index);
+            }
+            Expr::Unary { operand, .. } => f(operand),
+            Expr::Binary { left, right, .. } => {
+                f(left);
+                f(right);
+            }
+            Expr::Ternary {
+                condition,
+                then_branch,
+                else_branch,
+            } => {
+                f(condition);
+                f(then_branch);
+                f(else_branch);
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum UnaryOp {
     Not,
     Neg,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum BinaryOp {
     Add,
     Sub,

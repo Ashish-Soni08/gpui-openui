@@ -43,6 +43,8 @@ pub struct Theme {
     pub danger_soft: Rgba,
     pub info: Rgba,
     pub info_soft: Rgba,
+    // Typography
+    pub font_mono: &'static str,
     // Chart series colors
     pub chart_palette: [Rgba; 5],
 }
@@ -76,6 +78,7 @@ impl Theme {
             danger_soft: rgba(0xef444422),
             info: rgb(0x38bdf8),
             info_soft: rgba(0x38bdf822),
+            font_mono: "JetBrains Mono",
             chart_palette: [
                 rgb(0x3b82f6),
                 rgb(0x10b981),
@@ -114,6 +117,7 @@ impl Theme {
             danger_soft: rgba(0xdc26261a),
             info: rgb(0x0284c7),
             info_soft: rgba(0x0284c718),
+            font_mono: "JetBrains Mono",
             chart_palette: [
                 rgb(0x2563eb),
                 rgb(0x059669),

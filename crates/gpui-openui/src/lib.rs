@@ -4,28 +4,27 @@
 //! **OpenUI Lang 1.0**.
 //!
 //! ## Highlights
-//! - **Incremental Streaming Parser & Evaluator:** Parses incomplete OpenUI Lang 1.0 chunks
-//!   token-by-token (`StreamingParser`), auto-closing open expressions so the UI renders
-//!   progressively while tokens arrive.
-//! - **OpenUI Lang 1.0 Coverage:** Assignments, forward references, nested arrays/objects,
-//!   `$state` reactive bindings, `@Function` built-ins & custom functions (`@Count`, `@Sum`,
-//!   `@Avg`, `@Min`, `@Max`, `@Filter`, `@Sort`, `@Each`, `@Round`, `@Format`, `@If`, …),
-//!   `@Action` expressions (`@ToAssistant`, `@OpenUrl`, `@Set`, `@Reset`, `@Run`, custom actions),
-//!   `Query`/`Mutation`, stored message markers (`]]>openui:content`), and incremental patching.
-//! - **28+ Native GPUI Components:** Crisp Light & Dark themes, interactive buttons/checkboxes/
-//!   switches/tabs/selects/forms, tables, code blocks, callouts, and native GPU-rendered charts.
-//! - **Live SSE + Zero-Key Demo Streamer:** Supports OpenUI Gateway (`THESYS_API_KEY`),
-//!   Nebius Token Factory (`NEBIUS_API_KEY`), and OpenAI (`OPENAI_API_KEY`), plus a built-in
-//!   token-by-token Demo Streamer.
+//! - **100% Official OpenUI Lang 1.0 Conformance:** Incremental streaming parser & reactive
+//!   evaluator with depth caps, DAG memoization & budgets, strict JSON Schema validation,
+//!   lazy composite `@Actions`, `$state` bindings, `@Functions`, `Query`/`Mutation`, and patching.
+//! - **82 / 82 Standard OpenUI Components Natively in GPUI:** Crisp Light & Dark themes,
+//!   deterministic path-based element IDs, GPU canvas vector charts, GPU quad charts, full forms
+//!   with inline validation, tables, cards, and interactive controls.
+//! - **Type-Safe `#[derive(OpenUIComponent)]` & `#[derive(OpenUIChoice)]` Macros:** Single-crate
+//!   re-export alongside `gpui`.
+//! - **Hardened SSE Client + Zero-Key Demo Streamer:** HTTPS-enforced SSE streaming with timeouts,
+//!   bounded line reads, and redacted secrets.
 
 pub mod ast;
+pub mod cards;
 pub mod charts;
 pub mod components;
 pub mod derive;
-pub mod forms_cards;
+pub mod forms;
 pub mod functions;
 pub mod lexer;
 pub mod parser;
+pub mod presets;
 pub mod registry;
 pub mod renderer;
 pub mod runtime;
@@ -43,21 +42,23 @@ pub use derive::{OpenUIChoice, OpenUIComponentProps, OpenUIFromValue};
 pub use functions::{FunctionDef, FunctionRegistry};
 pub use gpui;
 pub use gpui_openui_macros::{OpenUIChoice, OpenUIComponent};
-pub use parser::{StreamingParser, merge_programs, parse};
+pub use parser::{MAX_PARSE_DEPTH, StreamingParser, format_program, merge_programs, parse};
+pub use presets::{DEMO_PRESETS, DemoPreset};
 pub use registry::{
     ActionSchema, ComponentRegistry, ComponentRenderer, ComponentSchema, InteractionCallbacks,
     PromptOptions, PropSchema, RenderContext,
 };
 pub use renderer::{HostActionCallback, OpenUIRenderer};
 pub use runtime::{
-    EvalResult, StateStore, ToolProvider, evaluate_program, evaluate_program_with_schema,
-    execute_action_plan,
+    EvalPolicy, EvalResult, MAX_EVAL_DEPTH, MAX_EVAL_NODES, MAX_EVAL_STEPS, StateStore,
+    ToolProvider, evaluate_program, evaluate_program_with_schema, execute_action_plan,
+    is_allowed_url,
 };
 pub use serde_json;
 pub use stream::{
-    DEMO_PRESETS, DemoPreset, LlmProvider, SseClientConfig, StreamEvent, StreamSpeed,
-    parse_sse_delta, split_into_llm_tokens, stream_chat_completion, stream_demo_program,
+    LlmProvider, MAX_SSE_LINE_BYTES, SseClientConfig, StreamEvent, StreamSpeed, parse_sse_delta,
+    split_into_llm_tokens, stream_chat_completion, stream_demo_program,
 };
 pub use theme::{Theme, ThemeMode};
 pub use validation::{LibrarySchema, serialize_to_openui, validate_field};
-pub use value::{ActionEvent, ActionPlan, ActionStep, ElementNode, Value};
+pub use value::{ActionEvent, ActionPlan, ActionStep, ElementNode, StateBinding, Value};
