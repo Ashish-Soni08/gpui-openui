@@ -6,10 +6,10 @@ use async_channel::Sender;
 use gpui::{Context, FontWeight, Render, Window, div, prelude::*, px};
 use indexmap::IndexMap;
 
+use crate::agent::{AgentActionOutcome, AgentError, AgentSnapshot, ControlAction, OpenUIRuntime};
 use crate::ast::ParseMeta;
-use crate::parser::StreamingParser;
 use crate::registry::{ComponentRegistry, InteractionCallbacks, RenderContext};
-use crate::runtime::{EvalResult, StateStore, ToolProvider, evaluate_program, execute_action_plan};
+use crate::runtime::{EvalResult, ToolProvider};
 use crate::theme::Theme;
 use crate::value::{ActionEvent, ActionPlan, Value};
 
@@ -26,12 +26,6 @@ enum UiInteraction {
         name: String,
         value: Value,
     },
-    SetFormField {
-        form_name: Option<String>,
-        field: String,
-        value: Value,
-        component_type: &'static str,
-    },
     UpdateField {
         state_key: Option<String>,
         form_name: Option<String>,
@@ -46,12 +40,8 @@ pub type HostActionCallback = Arc<dyn Fn(&ActionEvent) + Send + Sync>;
 
 /// Native GPU-accelerated GPUI view that incrementally parses and renders OpenUI Lang 1.0 streams.
 pub struct OpenUIRenderer {
-    parser: StreamingParser,
-    registry: ComponentRegistry,
-    store: StateStore,
-    tools: ToolProvider,
+    runtime: OpenUIRuntime,
     theme: Theme,
-    eval: EvalResult,
     last_eval_us: u64,
     stream_started_at: Option<Instant>,
     stream_elapsed_secs: f64,
@@ -83,7 +73,6 @@ impl OpenUIRenderer {
 
         let tx_action = tx.clone();
         let tx_state = tx.clone();
-        let tx_form = tx.clone();
         let tx_field = tx.clone();
 
         let callbacks = InteractionCallbacks {
@@ -96,14 +85,6 @@ impl OpenUIRenderer {
             }),
             on_state_change: Arc::new(move |name, value| {
                 let _ = tx_state.try_send(UiInteraction::SetState { name, value });
-            }),
-            on_form_field: Arc::new(move |form_name, field, value| {
-                let _ = tx_form.try_send(UiInteraction::SetFormField {
-                    form_name,
-                    field,
-                    value,
-                    component_type: "input",
-                });
             }),
             on_field_update: Arc::new(
                 move |state_key, form_name, field_name, value, component_type| {
@@ -119,12 +100,8 @@ impl OpenUIRenderer {
         };
 
         Self {
-            parser: StreamingParser::new(),
-            registry,
-            store: StateStore::new(),
-            tools: ToolProvider::new(),
+            runtime: OpenUIRuntime::new(registry),
             theme,
-            eval: EvalResult::default(),
             last_eval_us: 0,
             stream_started_at: None,
             stream_elapsed_secs: 0.0,
@@ -162,15 +139,15 @@ impl OpenUIRenderer {
     }
 
     pub fn set_tools(&mut self, tools: ToolProvider) {
-        self.tools = tools;
+        self.runtime.set_tools(tools);
     }
 
     pub fn registry(&self) -> &ComponentRegistry {
-        &self.registry
+        self.runtime.registry()
     }
 
     pub fn registry_mut(&mut self) -> &mut ComponentRegistry {
-        &mut self.registry
+        self.runtime.registry_mut()
     }
 
     pub fn theme(&self) -> &Theme {
@@ -192,28 +169,30 @@ impl OpenUIRenderer {
         if let Some(t0) = self.stream_started_at {
             self.stream_elapsed_secs = t0.elapsed().as_secs_f64().max(0.001);
         }
-        self.parser.push(chunk);
-        self.reevaluate();
+        let start = Instant::now();
+        self.runtime.push_chunk(chunk);
+        self.last_eval_us = start.elapsed().as_micros() as u64;
         cx.notify();
     }
 
     /// Replace the document with a full OpenUI Lang 1.0 program and evaluate immediately (single parse).
     pub fn set_source(&mut self, source: &str, cx: &mut Context<Self>) {
-        self.store.clear();
         self.action_log.clear();
         self.is_streaming = false;
         self.stream_started_at = None;
         self.stream_elapsed_secs = 0.0;
         self.token_count = source.split_whitespace().count();
-        self.parser.set_source(source);
-        self.reevaluate();
+        let start = Instant::now();
+        self.runtime.set_source(source);
+        self.last_eval_us = start.elapsed().as_micros() as u64;
         cx.notify();
     }
 
     /// Apply an incremental edit patch on top of the current program.
     pub fn apply_patch(&mut self, patch: &str, cx: &mut Context<Self>) {
-        self.parser.apply_patch(patch);
-        self.reevaluate();
+        let start = Instant::now();
+        self.runtime.apply_patch(patch);
+        self.last_eval_us = start.elapsed().as_micros() as u64;
         cx.notify();
     }
 
@@ -223,16 +202,15 @@ impl OpenUIRenderer {
         if let Some(t0) = self.stream_started_at {
             self.stream_elapsed_secs = t0.elapsed().as_secs_f64().max(0.001);
         }
-        self.parser.finish();
-        self.reevaluate();
+        let start = Instant::now();
+        self.runtime.finish();
+        self.last_eval_us = start.elapsed().as_micros() as u64;
         cx.notify();
     }
 
     /// Reset parser, reactive state, and action log for a fresh stream.
     pub fn reset(&mut self, cx: &mut Context<Self>) {
-        self.parser.reset();
-        self.store.clear();
-        self.eval = EvalResult::default();
+        self.runtime.reset();
         self.last_eval_us = 0;
         self.stream_started_at = None;
         self.stream_elapsed_secs = 0.0;
@@ -243,15 +221,16 @@ impl OpenUIRenderer {
     }
 
     pub fn set_state(&mut self, name: &str, value: Value, cx: &mut Context<Self>) {
-        self.store.set(name, value);
-        self.reevaluate();
+        let start = Instant::now();
+        self.runtime.set_state(name, value);
+        self.last_eval_us = start.elapsed().as_micros() as u64;
         cx.notify();
     }
 
     /// Produce a structured semantic snapshot of all interactive controls & live `$state` for
     /// embedded AI agents or headless integration tests.
-    pub fn agent_snapshot(&self) -> crate::agent::AgentSnapshot {
-        crate::agent::build_agent_snapshot(&self.eval, &self.store)
+    pub fn agent_snapshot(&self) -> AgentSnapshot {
+        self.runtime.agent_snapshot()
     }
 
     /// Programmatically operate an interactive control by `id`, `state_key`, or case-insensitive
@@ -259,48 +238,31 @@ impl OpenUIRenderer {
     pub fn invoke_control(
         &mut self,
         target: &str,
-        action: crate::agent::ControlAction,
+        action: ControlAction,
         cx: &mut Context<Self>,
-    ) -> Result<crate::agent::AgentActionOutcome, crate::agent::AgentError> {
-        let program = self.parser.result().program.clone();
+    ) -> Result<AgentActionOutcome, AgentError> {
         let start = Instant::now();
-        let outcome = crate::agent::invoke_control_internal(
-            target,
-            action,
-            &program,
-            &self.registry,
-            &mut self.store,
-            &self.tools,
-            &mut self.eval,
-        )?;
+        let outcome = self.runtime.invoke_control(target, action)?;
         self.last_eval_us = start.elapsed().as_micros() as u64;
-        for ev in &outcome.emitted_actions {
-            if let Some(cb) = &self.on_host_action {
-                cb(ev);
-            }
-            self.action_log.push_back(ev.clone());
-            if self.action_log.len() > MAX_ACTION_LOG_LEN {
-                self.action_log.pop_front();
-            }
-        }
+        self.record_action_events(outcome.emitted_actions.iter().cloned());
         cx.notify();
         Ok(outcome)
     }
 
     pub fn source(&self) -> &str {
-        self.parser.buffer()
+        self.runtime.source()
     }
 
     pub fn meta(&self) -> &ParseMeta {
-        &self.parser.result().meta
+        self.runtime.meta()
     }
 
     pub fn eval_result(&self) -> &EvalResult {
-        &self.eval
+        self.runtime.eval_result()
     }
 
     pub fn state(&self) -> &IndexMap<String, Value> {
-        self.store.all_state()
+        self.runtime.state()
     }
 
     pub fn action_log(&self) -> &VecDeque<ActionEvent> {
@@ -316,7 +278,7 @@ impl OpenUIRenderer {
     }
 
     pub fn parse_time_us(&self) -> u64 {
-        self.parser.result().meta.parse_time_us
+        self.runtime.meta().parse_time_us
     }
 
     pub fn eval_time_us(&self) -> u64 {
@@ -324,7 +286,7 @@ impl OpenUIRenderer {
     }
 
     pub fn total_parse_eval_us(&self) -> u64 {
-        self.parser.result().meta.parse_time_us + self.last_eval_us
+        self.runtime.meta().parse_time_us + self.last_eval_us
     }
 
     pub fn throughput_chunks_per_sec(&self) -> f64 {
@@ -335,64 +297,33 @@ impl OpenUIRenderer {
         }
     }
 
-    fn reevaluate(&mut self) {
-        let start = Instant::now();
-        self.eval = evaluate_program(
-            &self.parser.result().program,
-            &self.registry,
-            &mut self.store,
-            &self.tools,
-        );
-        self.last_eval_us = start.elapsed().as_micros() as u64;
+    fn record_action_events(&mut self, events: impl IntoIterator<Item = ActionEvent>) {
+        for ev in events {
+            if let Some(cb) = &self.on_host_action {
+                cb(&ev);
+            }
+            self.action_log.push_back(ev);
+            if self.action_log.len() > MAX_ACTION_LOG_LEN {
+                self.action_log.pop_front();
+            }
+        }
     }
 
     fn handle_interaction(&mut self, interaction: UiInteraction, cx: &mut Context<Self>) {
+        let start = Instant::now();
         match interaction {
             UiInteraction::Action {
                 trigger_label,
                 form_name,
                 plan,
             } => {
-                let events = execute_action_plan(
-                    &plan,
-                    &trigger_label,
-                    form_name.as_deref(),
-                    &self.parser.result().program,
-                    &self.registry,
-                    &mut self.store,
-                    &self.tools,
-                );
-                for ev in events {
-                    if let Some(cb) = &self.on_host_action {
-                        cb(&ev);
-                    }
-                    self.action_log.push_back(ev);
-                    if self.action_log.len() > MAX_ACTION_LOG_LEN {
-                        self.action_log.pop_front();
-                    }
-                }
-                self.reevaluate();
-                cx.notify();
+                let events =
+                    self.runtime
+                        .execute_action(&plan, &trigger_label, form_name.as_deref());
+                self.record_action_events(events);
             }
             UiInteraction::SetState { name, value } => {
-                self.store.set(&name, value);
-                self.reevaluate();
-                cx.notify();
-            }
-            UiInteraction::SetFormField {
-                form_name,
-                field,
-                value,
-                component_type,
-            } => {
-                self.store.set_form_field_typed(
-                    form_name.as_deref(),
-                    &field,
-                    value,
-                    component_type,
-                );
-                self.reevaluate();
-                cx.notify();
+                self.runtime.set_state(&name, value);
             }
             UiInteraction::UpdateField {
                 state_key,
@@ -401,21 +332,17 @@ impl OpenUIRenderer {
                 value,
                 component_type,
             } => {
-                if let Some(key) = state_key {
-                    self.store.set(&key, value.clone());
-                }
-                if let Some(field) = field_name {
-                    self.store.set_form_field_typed(
-                        form_name.as_deref(),
-                        &field,
-                        value,
-                        component_type,
-                    );
-                }
-                self.reevaluate();
-                cx.notify();
+                self.runtime.update_field(
+                    state_key.as_deref(),
+                    form_name.as_deref(),
+                    field_name.as_deref(),
+                    value,
+                    component_type,
+                );
             }
         }
+        self.last_eval_us = start.elapsed().as_micros() as u64;
+        cx.notify();
     }
 }
 
@@ -423,7 +350,7 @@ impl Render for OpenUIRenderer {
     fn render(&mut self, window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
         let t = &self.theme;
 
-        let Some(root) = &self.eval.root else {
+        let Some(root) = &self.runtime.eval_result().root else {
             return div()
                 .flex()
                 .flex_col()
@@ -432,7 +359,7 @@ impl Render for OpenUIRenderer {
                 .items_center()
                 .justify_center()
                 .gap(px(8.0))
-                .rounded(px(10.0))
+                .rounded(px(t.radius_lg))
                 .border_1()
                 .border_color(t.border)
                 .bg(t.bg_surface)
@@ -457,16 +384,16 @@ impl Render for OpenUIRenderer {
         };
 
         let ctx = RenderContext {
-            registry: &self.registry,
+            registry: self.runtime.registry(),
             theme: &self.theme,
-            state: self.store.all_state(),
+            state: self.runtime.state(),
             callbacks: &self.callbacks,
             form_name: None,
             depth: 0,
             id_path: 0x517c_c1b7_2722_0a95,
         };
 
-        let rendered_tree = self.registry.render_element(root, window, &ctx);
+        let rendered_tree = self.runtime.registry().render_element(root, window, &ctx);
 
         let mut container = div()
             .flex()
@@ -485,7 +412,7 @@ impl Render for OpenUIRenderer {
                     .gap(px(8.0))
                     .px(px(10.0))
                     .py(px(6.0))
-                    .rounded(px(6.0))
+                    .rounded(px(t.radius_sm))
                     .bg(t.accent_soft)
                     .child(div().w(px(7.0)).h(px(7.0)).rounded(px(999.0)).bg(t.accent))
                     .child(
@@ -495,8 +422,8 @@ impl Render for OpenUIRenderer {
                             .text_color(t.accent)
                             .child(format!(
                                 "Streaming progressively… {} statements, {} components",
-                                self.parser.result().meta.statement_count,
-                                self.eval.component_count
+                                self.runtime.meta().statement_count,
+                                self.runtime.eval_result().component_count
                             )),
                     ),
             );

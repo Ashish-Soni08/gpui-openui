@@ -99,3 +99,23 @@ fn derive_openui_component_schema_docs_defaults_and_decoding() {
         }
     );
 }
+
+#[test]
+fn derive_unwraps_state_binding_for_option_vec_and_defaults() {
+    let src = r#"
+$filter = null
+$sponsor = null
+root = DealHealthCard("Northstar", 420000, "on-track", $sponsor, $filter)
+"#;
+    let parsed = parse(src);
+    let mut reg = ComponentRegistry::with_builtins();
+    reg.register_schema(DealHealthCard::component_schema());
+    let mut store = StateStore::new();
+    let tools = ToolProvider::new();
+    let eval = evaluate_program(&parsed.program, &reg, &mut store, &tools);
+    let root = eval.root.expect("evaluated root");
+    let decoded = DealHealthCard::from_element_node(&root).expect("unwrap StateBinding null");
+    assert_eq!(decoded.account, "Northstar");
+    assert_eq!(decoded.sponsor, "None assigned"); // default preserved across null StateBinding
+    assert_eq!(decoded.filter, None); // Option<String> unwrapped across null StateBinding
+}

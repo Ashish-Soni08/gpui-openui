@@ -199,7 +199,7 @@ pub fn derive_openui_component(input: TokenStream) -> TokenStream {
 
         if let Some(default_expr) = f_meta.default {
             field_decoders.push(quote! {
-                #f_ident: match node.prop(#prop_name) {
+                #f_ident: match node.prop(#prop_name).map(::gpui_openui::Value::unwrap_binding) {
                     ::std::option::Option::None | ::std::option::Option::Some(::gpui_openui::Value::Null) => (#default_expr).into(),
                     some_val => <#f_ty as ::gpui_openui::OpenUIFromValue>::from_openui_value(some_val)
                         .map_err(|e| ::std::format!("{}.{}: {e}", #comp_name, #prop_name))?,

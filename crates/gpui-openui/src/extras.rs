@@ -1,8 +1,6 @@
 use std::f32::consts::PI;
 
-use gpui::{
-    AnyElement, FontWeight, Hsla, PathBuilder, Rgba, Window, canvas, div, point, prelude::*, px,
-};
+use gpui::{AnyElement, FontWeight, Hsla, Rgba, Window, canvas, div, prelude::*, px};
 
 use crate::components::render_pill;
 use crate::registry::{ComponentRegistry, RenderContext};
@@ -143,8 +141,9 @@ fn render_heatmap(
         min_v = 0.0;
         max_v = 1.0;
     }
-    let span = (max_v - min_v).max(1e-9);
     let unit = props.unit.as_deref().unwrap_or("");
+    const MAX_HEATMAP_ROWS: usize = 64;
+    const MAX_HEATMAP_COLS: usize = 64;
 
     // Scale legend (5 intensity stops)
     let mut legend = div().flex().flex_row().items_center().gap(px(4.0)).child(
@@ -188,6 +187,14 @@ fn render_heatmap(
         )
         .child(legend);
 
+    let raw_cols = props
+        .columns
+        .len()
+        .max(props.values.iter().map(Vec::len).max().unwrap_or(0));
+    let num_cols = raw_cols.min(MAX_HEATMAP_COLS);
+    let raw_rows = props.rows.len().max(props.values.len());
+    let num_rows = raw_rows.min(MAX_HEATMAP_ROWS);
+
     // Column header row
     let mut col_header = div()
         .flex()
@@ -196,7 +203,12 @@ fn render_heatmap(
         .items_center()
         .gap(px(4.0))
         .child(div().w(px(88.0)));
-    for col in &props.columns {
+    for c_idx in 0..num_cols {
+        let label = props
+            .columns
+            .get(c_idx)
+            .cloned()
+            .unwrap_or_else(|| format!("C{}", c_idx + 1));
         col_header = col_header.child(
             div()
                 .flex_1()
@@ -206,7 +218,7 @@ fn render_heatmap(
                 .font_family(t.font_mono)
                 .text_size(px(10.5))
                 .text_color(t.text_muted)
-                .child(col.clone()),
+                .child(label),
         );
     }
 
@@ -217,12 +229,12 @@ fn render_heatmap(
         .gap(px(4.0))
         .child(col_header);
 
-    let num_cols = props
-        .columns
-        .len()
-        .max(props.values.iter().map(Vec::len).max().unwrap_or(0));
-
-    for (r_idx, row_label) in props.rows.iter().enumerate() {
+    for r_idx in 0..num_rows {
+        let row_label = props
+            .rows
+            .get(r_idx)
+            .cloned()
+            .unwrap_or_else(|| format!("R{}", r_idx + 1));
         let mut row_div = div()
             .flex()
             .flex_row()
@@ -235,7 +247,7 @@ fn render_heatmap(
                     .font_family(t.font_mono)
                     .text_size(px(11.0))
                     .text_color(t.text_secondary)
-                    .child(row_label.clone()),
+                    .child(row_label),
             );
 
         let row_vals = props.values.get(r_idx);
@@ -245,7 +257,7 @@ fn render_heatmap(
                 .copied()
                 .filter(|v| v.is_finite())
                 .unwrap_or(min_v);
-            let norm = ((val - min_v) / span).clamp(0.0, 1.0) as f32;
+            let norm = crate::charts::geometry::normalize_unit(val, min_v, max_v) as f32;
             let bg = heatmap_color(norm, props.palette, ctx);
             let fg = contrasting_text(bg);
             row_div = row_div.child(
@@ -280,49 +292,6 @@ fn render_heatmap(
         .into_any_element()
 }
 
-#[derive(Clone, Copy)]
-struct ArcBand {
-    cx: f32,
-    cy: f32,
-    inner_r: f32,
-    outer_r: f32,
-    start: f32,
-    end: f32,
-}
-
-fn paint_arc_band(window: &mut Window, band: ArcBand, color: Hsla) {
-    if (band.end - band.start).abs() < 1e-4 {
-        return;
-    }
-    let steps = 40usize;
-    let mut b = PathBuilder::fill();
-    for i in 0..=steps {
-        let f = i as f32 / steps as f32;
-        let a = band.start + (band.end - band.start) * f;
-        let pt = point(
-            px(band.cx + band.outer_r * a.cos()),
-            px(band.cy - band.outer_r * a.sin()),
-        );
-        if i == 0 {
-            b.move_to(pt);
-        } else {
-            b.line_to(pt);
-        }
-    }
-    for i in (0..=steps).rev() {
-        let f = i as f32 / steps as f32;
-        let a = band.start + (band.end - band.start) * f;
-        b.line_to(point(
-            px(band.cx + band.inner_r * a.cos()),
-            px(band.cy - band.inner_r * a.sin()),
-        ));
-    }
-    b.close();
-    if let Ok(path) = b.build() {
-        window.paint_path(path, color);
-    }
-}
-
 fn render_gauge(props: GaugeProps, _window: &mut Window, ctx: &RenderContext<'_>) -> AnyElement {
     let t = ctx.theme;
     let min = if props.min.is_finite() {
@@ -340,7 +309,7 @@ fn render_gauge(props: GaugeProps, _window: &mut Window, ctx: &RenderContext<'_>
     } else {
         min
     };
-    let frac = ((val - min) / (max - min)).clamp(0.0, 1.0) as f32;
+    let frac = crate::charts::geometry::normalize_unit(val, min, max) as f32;
 
     let fill_rgba = match props.tone {
         GaugeTone::Accent => t.accent,
@@ -377,76 +346,80 @@ fn render_gauge(props: GaugeProps, _window: &mut Window, ctx: &RenderContext<'_>
             let halo_inner = outer_r + 3.0;
             let halo_outer = outer_r + 6.0;
 
-            // Subtle outer threshold bands (0-65% healthy, 65-85% warn, 85-100% critical)
-            paint_arc_band(
+            use crate::charts::geometry::{ArcWedge, paint_arc_wedge, paint_circle};
+
+            // Screen-space top semicircle: -PI (left) clockwise over -PI/2 (top) to 0.0 (right).
+            paint_arc_wedge(
                 window,
-                ArcBand {
+                ArcWedge {
                     cx,
                     cy,
-                    inner_r: halo_inner,
                     outer_r: halo_outer,
-                    start: PI,
-                    end: PI * 0.35,
+                    inner_r: halo_inner,
+                    start_angle: -PI,
+                    end_angle: -PI * 0.35,
+                    color: ok_band,
                 },
-                ok_band,
             );
-            paint_arc_band(
+            paint_arc_wedge(
                 window,
-                ArcBand {
+                ArcWedge {
                     cx,
                     cy,
-                    inner_r: halo_inner,
                     outer_r: halo_outer,
-                    start: PI * 0.35,
-                    end: PI * 0.15,
+                    inner_r: halo_inner,
+                    start_angle: -PI * 0.35,
+                    end_angle: -PI * 0.15,
+                    color: warn_band,
                 },
-                warn_band,
             );
-            paint_arc_band(
+            paint_arc_wedge(
                 window,
-                ArcBand {
+                ArcWedge {
                     cx,
                     cy,
-                    inner_r: halo_inner,
                     outer_r: halo_outer,
-                    start: PI * 0.15,
-                    end: 0.0,
+                    inner_r: halo_inner,
+                    start_angle: -PI * 0.15,
+                    end_angle: 0.0,
+                    color: crit_band,
                 },
-                crit_band,
             );
 
             // Background track & active value progress sweep
-            paint_arc_band(
+            paint_arc_wedge(
                 window,
-                ArcBand {
+                ArcWedge {
                     cx,
                     cy,
-                    inner_r,
                     outer_r,
-                    start: PI,
-                    end: 0.0,
-                },
-                track_color,
-            );
-            let end_angle = PI * (1.0 - frac);
-            paint_arc_band(
-                window,
-                ArcBand {
-                    cx,
-                    cy,
                     inner_r,
-                    outer_r,
-                    start: PI,
-                    end: end_angle,
+                    start_angle: -PI,
+                    end_angle: 0.0,
+                    color: track_color,
                 },
-                fill_color,
             );
+            let end_angle = -PI * (1.0 - frac);
+            if frac > 1e-4 {
+                paint_arc_wedge(
+                    window,
+                    ArcWedge {
+                        cx,
+                        cy,
+                        outer_r,
+                        inner_r,
+                        start_angle: -PI,
+                        end_angle,
+                        color: fill_color,
+                    },
+                );
+            }
 
             // Indicator dot centered on active arc tip
             let mid_r = (inner_r + outer_r) * 0.5;
             let tip_x = cx + mid_r * end_angle.cos();
-            let tip_y = cy - mid_r * end_angle.sin();
-            crate::charts::geometry::paint_circle(window, tip_x, tip_y, 3.5, tip_color);
+            let tip_y = cy + mid_r * end_angle.sin();
+            paint_circle(window, tip_x, tip_y, 3.5, tip_color);
         },
     )
     .w_full()

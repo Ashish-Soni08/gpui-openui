@@ -149,6 +149,26 @@ pub const CATPPUCCIN_MOCHA_ZED_JSON: &str = r##"{
 }"##;
 
 pub(super) fn build_preset(id: DesignSystemId) -> Theme {
+    use std::sync::OnceLock;
+    static ZINC_DARK: OnceLock<Theme> = OnceLock::new();
+    static ZINC_LIGHT: OnceLock<Theme> = OnceLock::new();
+    static PAPER: OnceLock<Theme> = OnceLock::new();
+    static TOKYO: OnceLock<Theme> = OnceLock::new();
+    static CATPPUCCIN: OnceLock<Theme> = OnceLock::new();
+    static TERMINAL: OnceLock<Theme> = OnceLock::new();
+
+    let cell = match id {
+        DesignSystemId::ShadcnZincDark => &ZINC_DARK,
+        DesignSystemId::ShadcnZincLight => &ZINC_LIGHT,
+        DesignSystemId::ShadcnPaper => &PAPER,
+        DesignSystemId::TokyoNight => &TOKYO,
+        DesignSystemId::CatppuccinMocha => &CATPPUCCIN,
+        DesignSystemId::BloombergTerminal => &TERMINAL,
+    };
+    cell.get_or_init(|| build_preset_uncached(id)).clone()
+}
+
+fn build_preset_uncached(id: DesignSystemId) -> Theme {
     match id {
         DesignSystemId::ShadcnZincDark => {
             let mut t =

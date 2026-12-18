@@ -165,6 +165,10 @@ impl OpenUIRuntime {
         self.parser.buffer()
     }
 
+    pub fn meta(&self) -> &crate::ast::ParseMeta {
+        &self.parser.result().meta
+    }
+
     pub fn program(&self) -> &Program {
         &self.parser.result().program
     }
@@ -182,6 +186,44 @@ impl OpenUIRuntime {
         self.reevaluate();
     }
 
+    pub(crate) fn execute_action(
+        &mut self,
+        plan: &ActionPlan,
+        trigger_label: &str,
+        form_name: Option<&str>,
+    ) -> Vec<ActionEvent> {
+        let events = execute_action_plan(
+            plan,
+            trigger_label,
+            form_name,
+            &self.parser.result().program,
+            &self.registry,
+            &mut self.store,
+            &self.tools,
+        );
+        self.reevaluate();
+        events
+    }
+
+    pub(crate) fn update_field(
+        &mut self,
+        state_key: Option<&str>,
+        form_name: Option<&str>,
+        field_name: Option<&str>,
+        value: Value,
+        component_type: &str,
+    ) {
+        write_field_value(
+            &mut self.store,
+            state_key,
+            form_name,
+            field_name,
+            value,
+            component_type,
+        );
+        self.reevaluate();
+    }
+
     /// Build a semantic snapshot of all interactive controls, live `$state`, and diagnostics.
     pub fn agent_snapshot(&self) -> AgentSnapshot {
         build_agent_snapshot(&self.eval, &self.store)
@@ -195,17 +237,15 @@ impl OpenUIRuntime {
         target: &str,
         action: ControlAction,
     ) -> Result<AgentActionOutcome, AgentError> {
-        let program = self.parser.result().program.clone();
-        let outcome = invoke_control_internal(
+        invoke_control_internal(
             target,
             action,
-            &program,
+            &self.parser.result().program,
             &self.registry,
             &mut self.store,
             &self.tools,
             &mut self.eval,
-        )?;
-        Ok(outcome)
+        )
     }
 
     fn reevaluate(&mut self) {
@@ -318,7 +358,13 @@ pub(crate) fn invoke_control_internal(
                         }
                         Value::Object(current)
                     }
-                    ControlAction::SetValue(val) => val,
+                    ControlAction::SetValue(Value::Object(map)) => Value::Object(map),
+                    other => {
+                        return Err(AgentError::UnsupportedAction {
+                            role: matched.snapshot.role,
+                            action: format!("{other:?}"),
+                        });
+                    }
                 };
                 write_field_value(
                     store,
@@ -358,37 +404,57 @@ pub(crate) fn invoke_control_internal(
         }
         ControlRole::Tabs | ControlRole::Accordion => {
             let key = state_key.unwrap_or(&matched.snapshot.label);
+            let cur = store
+                .get(key)
+                .and_then(Value::as_opt_string)
+                .or_else(|| {
+                    matched
+                        .snapshot
+                        .value
+                        .as_ref()
+                        .and_then(Value::as_opt_string)
+                })
+                .unwrap_or_default();
             let next_val = match action {
-                ControlAction::Select(opt) => resolve_option(&matched.option_pairs, &opt)
-                    .ok_or_else(|| AgentError::InvalidOption {
-                        target: matched.snapshot.label.clone(),
-                        option: opt,
-                        available: matched.snapshot.options.clone(),
-                    })?,
+                ControlAction::Select(opt) => {
+                    let resolved =
+                        resolve_option(&matched.option_pairs, &opt).ok_or_else(|| {
+                            AgentError::InvalidOption {
+                                target: matched.snapshot.label.clone(),
+                                option: opt,
+                                available: matched.snapshot.options.clone(),
+                            }
+                        })?;
+                    if matched.snapshot.role == ControlRole::Accordion && cur == resolved {
+                        String::new()
+                    } else {
+                        resolved
+                    }
+                }
                 ControlAction::SetValue(v) => v.to_display_string(),
                 ControlAction::Click | ControlAction::Toggle => {
-                    let cur = store
-                        .get(key)
-                        .and_then(Value::as_opt_string)
-                        .or_else(|| {
-                            matched
-                                .snapshot
-                                .value
-                                .as_ref()
-                                .and_then(Value::as_opt_string)
-                        })
-                        .unwrap_or_default();
-                    let next_idx = matched
-                        .option_pairs
-                        .iter()
-                        .position(|(v, _)| v == &cur)
-                        .map(|i| (i + 1) % matched.option_pairs.len().max(1))
-                        .unwrap_or(0);
-                    matched
-                        .option_pairs
-                        .get(next_idx)
-                        .map(|(v, _)| v.clone())
-                        .unwrap_or_default()
+                    if matched.option_pairs.is_empty() {
+                        return Err(AgentError::InvalidOption {
+                            target: matched.snapshot.label.clone(),
+                            option: String::new(),
+                            available: Vec::new(),
+                        });
+                    }
+                    if matched.snapshot.role == ControlRole::Accordion {
+                        if !cur.is_empty() {
+                            String::new()
+                        } else {
+                            matched.option_pairs[0].0.clone()
+                        }
+                    } else {
+                        let next_idx = matched
+                            .option_pairs
+                            .iter()
+                            .position(|(v, _)| v == &cur)
+                            .map(|i| (i + 1) % matched.option_pairs.len())
+                            .unwrap_or(0);
+                        matched.option_pairs[next_idx].0.clone()
+                    }
                 }
             };
             store.set(key, Value::String(next_val));
@@ -430,24 +496,84 @@ pub(crate) fn invoke_control_internal(
                         Value::String(resolved)
                     }
                 }
-                ControlAction::SetValue(val) => val,
+                ControlAction::SetValue(val) => match &val {
+                    Value::String(s) => {
+                        let resolved =
+                            resolve_option(&matched.option_pairs, s).unwrap_or_else(|| s.clone());
+                        if matched.disabled_options.iter().any(|d| d == &resolved) {
+                            return Err(AgentError::ControlDisabled(resolved));
+                        }
+                        if matched.multi_mode {
+                            Value::Array(vec![Value::String(resolved)])
+                        } else {
+                            Value::String(resolved)
+                        }
+                    }
+                    Value::Array(items) => {
+                        let mut cleaned = Vec::with_capacity(items.len());
+                        for item in items {
+                            if let Some(s) = item.as_opt_string() {
+                                let resolved =
+                                    resolve_option(&matched.option_pairs, &s).unwrap_or(s);
+                                if matched.disabled_options.iter().any(|d| d == &resolved) {
+                                    return Err(AgentError::ControlDisabled(resolved));
+                                }
+                                cleaned.push(Value::String(resolved));
+                            }
+                        }
+                        Value::Array(cleaned)
+                    }
+                    _ => val,
+                },
                 ControlAction::Click | ControlAction::Toggle => {
-                    let cur = store
-                        .get(key)
-                        .and_then(Value::as_opt_string)
-                        .unwrap_or_default();
-                    let next_idx = matched
+                    let enabled_pairs: Vec<&(String, String)> = matched
                         .option_pairs
                         .iter()
-                        .position(|(v, _)| v == &cur)
-                        .map(|i| (i + 1) % matched.option_pairs.len().max(1))
-                        .unwrap_or(0);
-                    let chosen = matched
-                        .option_pairs
-                        .get(next_idx)
-                        .map(|(v, _)| v.clone())
-                        .unwrap_or_default();
-                    Value::String(chosen)
+                        .filter(|(v, _)| !matched.disabled_options.iter().any(|d| d == v))
+                        .collect();
+                    if enabled_pairs.is_empty() {
+                        return Err(AgentError::ControlDisabled(matched.snapshot.label.clone()));
+                    }
+                    if matched.multi_mode {
+                        let mut list = match store.get(key).or(matched.snapshot.value.as_ref()) {
+                            Some(Value::Array(arr)) => arr
+                                .iter()
+                                .filter_map(Value::as_opt_string)
+                                .collect::<Vec<_>>(),
+                            Some(Value::String(s)) if !s.is_empty() => vec![s.clone()],
+                            _ => Vec::new(),
+                        };
+                        let candidate = enabled_pairs
+                            .iter()
+                            .find(|(v, _)| !list.iter().any(|x| x == v))
+                            .unwrap_or(&enabled_pairs[0])
+                            .0
+                            .clone();
+                        if let Some(pos) = list.iter().position(|x| x == &candidate) {
+                            list.remove(pos);
+                        } else {
+                            list.push(candidate);
+                        }
+                        Value::Array(list.into_iter().map(Value::String).collect())
+                    } else {
+                        let cur = store
+                            .get(key)
+                            .and_then(Value::as_opt_string)
+                            .or_else(|| {
+                                matched
+                                    .snapshot
+                                    .value
+                                    .as_ref()
+                                    .and_then(Value::as_opt_string)
+                            })
+                            .unwrap_or_default();
+                        let next_idx = enabled_pairs
+                            .iter()
+                            .position(|(v, _)| v == &cur)
+                            .map(|i| (i + 1) % enabled_pairs.len())
+                            .unwrap_or(0);
+                        Value::String(enabled_pairs[next_idx].0.clone())
+                    }
                 }
             };
             write_field_value(
@@ -477,7 +603,17 @@ pub(crate) fn invoke_control_internal(
                             other => other.as_f64(),
                         })
                         .unwrap_or(min);
-                    (cur + (max - min) / 10.0).clamp(min, max)
+                    let step = if (max - min).is_finite() {
+                        (max - min) / 10.0
+                    } else {
+                        (max * 0.5 - min * 0.5) * 0.2
+                    };
+                    let next = cur + step;
+                    if next.is_finite() {
+                        next.clamp(min, max)
+                    } else {
+                        max
+                    }
                 }
                 other => {
                     return Err(AgentError::UnsupportedAction {
@@ -569,6 +705,9 @@ fn find_matching_control<'a>(
     target: &str,
 ) -> Option<&'a IndexedControl> {
     let q = target.trim();
+    if q.is_empty() {
+        return None;
+    }
     let q_no_dollar = q.trim_start_matches('$');
     // 1. Exact ID match
     if let Some(c) = controls.iter().find(|c| c.snapshot.id == q) {

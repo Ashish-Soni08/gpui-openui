@@ -10,6 +10,7 @@ use serde_json::{Value as JsonValue, json};
 pub const MAX_SSE_LINE_BYTES: usize = 256 * 1024;
 const SSE_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const SSE_RECV_RESPONSE_TIMEOUT: Duration = Duration::from_secs(60);
+const SSE_RECV_BODY_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// Streaming event emitted by either a live SSE provider or the built-in Demo Streamer.
 #[derive(Debug, Clone)]
@@ -145,21 +146,41 @@ impl SseClientConfig {
 
     /// Validate that `endpoint` satisfies HTTPS-only transport policy (allowing explicit loopback
     /// `http://localhost`, `http://127.0.0.1`, or `http://[::1]` for local inference servers).
+    /// Strictly rejects RFC 3986 userinfo (`@`) in the authority so spoofing such as
+    /// `http://localhost:80@evil.com/v1` can never bypass HTTPS enforcement.
     pub fn validate_endpoint(&self) -> Result<(), String> {
         let ep = self.endpoint.trim();
-        let lower = ep.to_ascii_lowercase();
-        if lower.starts_with("https://") {
+        let uri: ureq::http::Uri = ep
+            .parse()
+            .map_err(|err| format!("Invalid SSE endpoint `{ep}`: {err}"))?;
+        let scheme = uri
+            .scheme_str()
+            .map(str::to_ascii_lowercase)
+            .unwrap_or_default();
+        if scheme != "https" && scheme != "http" {
+            return Err(format!(
+                "Refusing SSE endpoint `{ep}`: unsupported scheme `{scheme}` (expected https or http)"
+            ));
+        }
+        let Some(authority) = uri.authority() else {
+            return Err(format!(
+                "Refusing SSE endpoint `{ep}`: missing host authority"
+            ));
+        };
+        if authority.as_str().contains('@') {
+            return Err(format!(
+                "Refusing SSE endpoint `{ep}`: URI userinfo (`@`) is forbidden"
+            ));
+        }
+        let host = authority.host().to_ascii_lowercase();
+        if host.is_empty() {
+            return Err(format!("Refusing SSE endpoint `{ep}`: empty host"));
+        }
+        if scheme == "https" {
             return Ok(());
         }
-        let is_loopback_http = lower.starts_with("http://localhost:")
-            || lower.starts_with("http://localhost/")
-            || lower == "http://localhost"
-            || lower.starts_with("http://127.0.0.1:")
-            || lower.starts_with("http://127.0.0.1/")
-            || lower == "http://127.0.0.1"
-            || lower.starts_with("http://[::1]:")
-            || lower.starts_with("http://[::1]/");
-        if lower.starts_with("http://") && (is_loopback_http || self.allow_insecure_http) {
+        let is_loopback_http = matches!(host.as_str(), "localhost" | "127.0.0.1" | "[::1]");
+        if is_loopback_http || self.allow_insecure_http {
             return Ok(());
         }
         Err(format!(
@@ -192,6 +213,7 @@ pub fn stream_chat_completion(
             .https_only(is_https)
             .timeout_connect(Some(SSE_CONNECT_TIMEOUT))
             .timeout_recv_response(Some(SSE_RECV_RESPONSE_TIMEOUT))
+            .timeout_recv_body(Some(SSE_RECV_BODY_TIMEOUT))
             .build();
         let agent: ureq::Agent = agent_cfg.into();
 

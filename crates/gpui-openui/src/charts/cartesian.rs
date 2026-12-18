@@ -63,8 +63,10 @@ pub(crate) fn render_bar_chart(
         .border_color(t.border_strong);
 
     let bar_max_px = (chart_height - 32.0).max(40.0);
+    let max_cats = labels.len().min(128);
+    let series_capped = &series_list[..series_list.len().min(16)];
 
-    for cat_idx in 0..labels.len() {
+    for cat_idx in 0..max_cats {
         if stacked {
             let mut stack_col = div()
                 .flex()
@@ -75,7 +77,7 @@ pub(crate) fn render_bar_chart(
                 .h_full()
                 .items_center()
                 .justify_end();
-            let total: f64 = series_list
+            let total: f64 = series_capped
                 .iter()
                 .map(|(_, vals)| vals.get(cat_idx).copied().unwrap_or(0.0).max(0.0))
                 .sum();
@@ -87,14 +89,16 @@ pub(crate) fn render_bar_chart(
                     .text_color(t.text_muted)
                     .child(format_number(total)),
             );
-            for (s_idx, (_name, vals)) in series_list.iter().enumerate().rev() {
+            for (s_idx, (_name, vals)) in series_capped.iter().enumerate().rev() {
                 let v = vals.get(cat_idx).copied().unwrap_or(0.0).max(0.0);
                 let h = ((v / max_val) as f32 * bar_max_px).clamp(2.0, bar_max_px);
                 stack_col = stack_col.child(
                     div()
                         .w_full()
                         .h(px(h))
-                        .when(s_idx == series_list.len() - 1, |s| s.rounded_t(px(4.0)))
+                        .when(s_idx == series_capped.len() - 1, |s| {
+                            s.rounded_t(px(t.radius_sm.min(4.0)))
+                        })
                         .bg(t.chart_color(s_idx)),
                 );
             }
@@ -118,7 +122,7 @@ pub(crate) fn render_bar_chart(
                 .justify_center()
                 .gap(px(4.0));
 
-            for (s_idx, (_s_name, vals)) in series_list.iter().enumerate() {
+            for (s_idx, (_s_name, vals)) in series_capped.iter().enumerate() {
                 let v = vals.get(cat_idx).copied().unwrap_or(0.0);
                 let is_neg = v < 0.0;
                 let bar_h = ((v.abs() / max_val) as f32 * bar_max_px).clamp(4.0, bar_max_px);
@@ -147,8 +151,8 @@ pub(crate) fn render_bar_chart(
                         div()
                             .w_full()
                             .h(px(bar_h))
-                            .when(is_neg, |s| s.rounded_b(px(4.0)))
-                            .when(!is_neg, |s| s.rounded_t(px(4.0)))
+                            .when(is_neg, |s| s.rounded_b(px(t.radius_sm.min(4.0))))
+                            .when(!is_neg, |s| s.rounded_t(px(t.radius_sm.min(4.0))))
                             .bg(color),
                     );
                 group = group.child(bar_col);
@@ -227,7 +231,7 @@ fn render_line_or_area(
     } else {
         1.0
     };
-    let span = (max_val - min_val).max(1e-9);
+    let _span_guard = max_val - min_val;
 
     let colors: Vec<Hsla> = (0..series_list.len()).map(|i| t.chart_color(i)).collect();
     let grid_color: Hsla = t.border.into();
@@ -257,7 +261,8 @@ fn render_line_or_area(
                 let pts: Vec<(f32, f32)> = (0..label_count)
                     .map(|i| {
                         let v = vals.get(i).copied().unwrap_or(0.0);
-                        let norm = ((v - min_val) / span).clamp(0.0, 1.0) as f32;
+                        let norm =
+                            crate::charts::geometry::normalize_unit(v, min_val, max_val) as f32;
                         (ox + i as f32 * step_x, oy + h - norm * h)
                     })
                     .collect();
@@ -389,10 +394,11 @@ pub(crate) fn render_horizontal_bar_chart(
         wrapper = wrapper.child(render_legend(&names, node.prop_str("yLabel"), ctx));
     }
 
-    for (cat_idx, label) in labels.iter().enumerate() {
+    let series_capped = &series_list[..series_list.len().min(16)];
+    for (cat_idx, label) in labels.iter().take(128).enumerate() {
         let mut bars = div().flex().flex_col().flex_1().min_w_0().gap(px(4.0));
         if stacked {
-            let total: f64 = series_list
+            let total: f64 = series_capped
                 .iter()
                 .map(|(_, vals)| vals.get(cat_idx).copied().unwrap_or(0.0).max(0.0))
                 .sum();
@@ -401,10 +407,10 @@ pub(crate) fn render_horizontal_bar_chart(
                 .flex_row()
                 .flex_1()
                 .h(px(12.0))
-                .rounded(px(4.0))
+                .rounded(px(t.radius_sm))
                 .bg(t.bg_subtle)
                 .overflow_hidden();
-            for (s_idx, (_s_name, vals)) in series_list.iter().enumerate() {
+            for (s_idx, (_s_name, vals)) in series_capped.iter().enumerate() {
                 let v = vals.get(cat_idx).copied().unwrap_or(0.0).max(0.0);
                 let frac = (v / max_val).clamp(0.0, 1.0) as f32;
                 if frac > 0.001 {
@@ -436,7 +442,7 @@ pub(crate) fn render_horizontal_bar_chart(
                     ),
             );
         } else {
-            for (s_idx, (_s_name, vals)) in series_list.iter().enumerate() {
+            for (s_idx, (_s_name, vals)) in series_capped.iter().enumerate() {
                 let v = vals.get(cat_idx).copied().unwrap_or(0.0);
                 let is_neg = v < 0.0;
                 let frac = (v.abs() / max_val).clamp(0.02, 1.0) as f32;
@@ -456,14 +462,14 @@ pub(crate) fn render_horizontal_bar_chart(
                             div()
                                 .flex_1()
                                 .h(px(10.0))
-                                .rounded(px(4.0))
+                                .rounded(px(t.radius_sm))
                                 .bg(t.bg_subtle)
                                 .overflow_hidden()
                                 .child(
                                     div()
                                         .h_full()
                                         .w(gpui::relative(frac))
-                                        .rounded(px(4.0))
+                                        .rounded(px(t.radius_sm))
                                         .bg(fill),
                                 ),
                         )
@@ -569,8 +575,7 @@ pub(crate) fn render_scatter_chart(
         min_y = 0.0;
         max_y = 100.0;
     }
-    let span_x = (max_x - min_x).max(1e-9);
-    let span_y = (max_y - min_y).max(1e-9);
+    let _ = (max_x - min_x, max_y - min_y);
 
     let colors: Vec<Hsla> = (0..datasets.len()).map(|i| t.chart_color(i)).collect();
     let grid_color: Hsla = t.border.into();
@@ -590,9 +595,15 @@ pub(crate) fn render_scatter_chart(
             for (idx, (_, pts)) in ds_clone.iter().enumerate() {
                 let color = colors[idx];
                 for &(x, y, z) in pts {
-                    let px_x = ox + ((x - min_x) / span_x).clamp(0.0, 1.0) as f32 * w;
-                    let px_y = oy + h - ((y - min_y) / span_y).clamp(0.0, 1.0) as f32 * h;
-                    let r = (z as f32).clamp(3.5, 11.0);
+                    let nx = crate::charts::geometry::normalize_unit(x, min_x, max_x) as f32;
+                    let ny = crate::charts::geometry::normalize_unit(y, min_y, max_y) as f32;
+                    let px_x = ox + nx * w;
+                    let px_y = oy + h - ny * h;
+                    let r = if z.is_finite() {
+                        (z as f32).clamp(3.5, 11.0)
+                    } else {
+                        5.0
+                    };
                     paint_circle(window, px_x, px_y, r, color.opacity(0.8));
                 }
             }

@@ -17,6 +17,10 @@ pub const MAX_EVAL_DEPTH: usize = 128;
 pub const MAX_EVAL_NODES: usize = 10_000;
 /// Maximum expression evaluation steps per evaluation pass (prevents CPU DoS / `@Each` blowup).
 pub const MAX_EVAL_STEPS: usize = 100_000;
+/// Maximum byte size allowed for any single string produced during evaluation (1 MiB).
+pub const MAX_EVAL_STRING_BYTES: usize = 1024 * 1024;
+/// Maximum number of action steps flattened into a single composite `Action([...])`.
+pub const MAX_ACTION_STEPS: usize = 256;
 
 /// Unified evaluation policy controlling strict JSON Schema validation vs permissive GPUI rendering.
 #[derive(Clone, Copy)]
@@ -494,11 +498,22 @@ impl<'a> EvalCtx<'a> {
                 if matches!(l.unwrap_binding(), Value::String(_))
                     || matches!(r.unwrap_binding(), Value::String(_))
                 {
-                    Value::String(format!(
-                        "{}{}",
-                        l.to_display_string(),
-                        r.to_display_string()
-                    ))
+                    let ls = l.to_display_string();
+                    let rs = r.to_display_string();
+                    let total_len = ls.len().saturating_add(rs.len());
+                    if total_len > MAX_EVAL_STRING_BYTES {
+                        self.record_budget_exceeded(format!(
+                            "String byte budget ({MAX_EVAL_STRING_BYTES} bytes) exceeded during concatenation"
+                        ));
+                        return Value::Null;
+                    }
+                    if !self.charge_nodes(1 + total_len / 64) {
+                        return Value::Null;
+                    }
+                    let mut out = String::with_capacity(total_len);
+                    out.push_str(&ls);
+                    out.push_str(&rs);
+                    Value::String(out)
                 } else {
                     Value::Number(coerce_number(&l) + coerce_number(&r))
                 }
@@ -546,7 +561,20 @@ impl<'a> EvalCtx<'a> {
                 _ => args,
             };
             for item in list {
+                if self.budget_exceeded {
+                    return Value::Null;
+                }
                 if let Value::Action(sub) = self.eval_expr(item, false) {
+                    let next_len = steps.len().saturating_add(sub.steps.len());
+                    if next_len > MAX_ACTION_STEPS {
+                        self.record_budget_exceeded(format!(
+                            "Composite Action step budget ({MAX_ACTION_STEPS}) exceeded"
+                        ));
+                        return Value::Null;
+                    }
+                    if !self.charge_nodes(sub.steps.len()) {
+                        return Value::Null;
+                    }
                     steps.extend(sub.steps);
                 }
             }
@@ -559,7 +587,6 @@ impl<'a> EvalCtx<'a> {
 
         let schema = self.registry.schema(name);
         let mut props = IndexMap::new();
-        let raw_args = Vec::new();
 
         for (idx, arg_expr) in args.iter().enumerate() {
             if self.budget_exceeded {
@@ -592,7 +619,6 @@ impl<'a> EvalCtx<'a> {
             component: name.to_string(),
             id: None,
             props,
-            raw_args,
             partial: false,
         })
     }
@@ -795,6 +821,37 @@ fn value_weight(val: &Value, cap: usize) -> usize {
                     walk(item, acc, cap);
                     if *acc >= cap {
                         return;
+                    }
+                }
+            }
+            Value::String(s) => {
+                *acc = acc.saturating_add(s.len() / 64).min(cap);
+            }
+            Value::Action(plan) => {
+                *acc = acc.saturating_add(plan.steps.len()).min(cap);
+                for step in &plan.steps {
+                    if *acc >= cap {
+                        return;
+                    }
+                    match step {
+                        ActionStep::ToAssistant {
+                            message, context, ..
+                        } => {
+                            *acc = acc.saturating_add(message.len() / 64).min(cap);
+                            if let Some(ctx) = context {
+                                walk(ctx, acc, cap);
+                            }
+                        }
+                        ActionStep::SetState { value, .. } => walk(value, acc, cap),
+                        ActionStep::Custom { raw_args, .. } => {
+                            for arg in raw_args {
+                                walk(arg, acc, cap);
+                                if *acc >= cap {
+                                    return;
+                                }
+                            }
+                        }
+                        _ => {}
                     }
                 }
             }

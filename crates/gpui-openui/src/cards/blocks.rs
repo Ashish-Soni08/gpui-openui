@@ -157,7 +157,7 @@ fn render_snippet_card_item(
         .justify_between()
         .gap(px(10.0))
         .p(px(12.0))
-        .rounded(px(9.0))
+        .rounded(px(t.radius_lg))
         .bg(t.bg_surface)
         .border_1()
         .border_color(t.border);
@@ -182,7 +182,7 @@ fn render_overview_card_item(
         .w_full()
         .gap(px(10.0))
         .p(px(14.0))
-        .rounded(px(10.0))
+        .rounded(px(t.radius_lg))
         .bg(t.bg_surface)
         .border_1()
         .border_color(t.border);
@@ -207,7 +207,7 @@ fn render_context_card_item(
         .w_full()
         .gap(px(6.0))
         .p(px(14.0))
-        .rounded(px(10.0))
+        .rounded(px(t.radius_lg))
         .bg(t.bg_subtle)
         .border_1()
         .border_color(t.border_strong);
@@ -232,7 +232,7 @@ fn render_composite_card_item(
         .w_full()
         .gap(px(10.0))
         .p(px(14.0))
-        .rounded(px(10.0))
+        .rounded(px(t.radius_lg))
         .bg(t.bg_surface)
         .border_1()
         .border_color(t.border);
@@ -271,7 +271,7 @@ fn render_visual_card_item(
         .min_h(px(120.0))
         .p(px(14.0))
         .gap(px(10.0))
-        .rounded(px(10.0))
+        .rounded(px(t.radius_lg))
         .bg(t.bg_elevated)
         .border_1()
         .border_color(t.border_strong);

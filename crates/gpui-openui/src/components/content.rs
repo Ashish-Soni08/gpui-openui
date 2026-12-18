@@ -351,7 +351,7 @@ fn render_markdown(
     if variant == "card" || variant == "sunk" {
         col = col
             .p(px(12.0))
-            .rounded(px(8.0))
+            .rounded(px(t.radius_md))
             .bg(if variant == "sunk" {
                 t.bg_subtle
             } else {
@@ -467,7 +467,7 @@ fn render_callout(node: &ElementNode, _window: &mut Window, ctx: &RenderContext<
         .min_w_0()
         .gap(px(10.0))
         .p(px(12.0))
-        .rounded(px(8.0))
+        .rounded(px(t.radius_md))
         .bg(soft_bg)
         .border_1()
         .border_color(accent)
@@ -486,7 +486,7 @@ fn render_image(node: &ElementNode, _window: &mut Window, ctx: &RenderContext<'_
         .w_full()
         .p(px(14.0))
         .gap(px(4.0))
-        .rounded(px(9.0))
+        .rounded(px(t.radius_md))
         .bg(t.bg_subtle)
         .border_1()
         .border_color(t.border)
@@ -527,7 +527,7 @@ fn render_image_block(
         .items_center()
         .justify_center()
         .gap(px(4.0))
-        .rounded(px(9.0))
+        .rounded(px(t.radius_md))
         .bg(t.bg_subtle)
         .border_1()
         .border_color(t.border)
@@ -577,7 +577,7 @@ fn render_image_gallery(
                     .min_w(px(150.0))
                     .p(px(12.0))
                     .gap(px(4.0))
-                    .rounded(px(8.0))
+                    .rounded(px(t.radius_md))
                     .bg(t.bg_subtle)
                     .border_1()
                     .border_color(t.border)
@@ -690,7 +690,7 @@ fn render_code_block(
         .flex_col()
         .w_full()
         .min_w_0()
-        .rounded(px(8.0))
+        .rounded(px(t.radius_md))
         .border_1()
         .border_color(t.border)
         .overflow_hidden()

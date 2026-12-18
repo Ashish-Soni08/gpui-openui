@@ -24,9 +24,9 @@
   - `Theme::from_shadcn_css(css, dark)` parses real `shadcn/ui` CSS (`:root` / `.dark`, hex, bare HSL `240 5.9% 10%`, `hsl(...)`, `rgb(...)`, pure-Rust CSS Color 4 `oklch(L C H)`, `--radius`, and `--chart-1..5`).
   - `Theme::from_zed_theme_json(json, theme_name)` imports official Zed `theme_family` JSON files directly into GPUI tokens.
   - Ships 5 built-in hot-swappable Design Systems (`ShadcnZincDark`/`Light`, `ShadcnPaper`, `TokyoNight`, `CatppuccinMocha`, `BloombergTerminal`) with per-theme geometry (`radius_sm`/`md`/`lg`) and a 1-click switcher bar in both `demo` and `gtm_brain`.
-- **Two-Way `AgentHandle` (`agent_snapshot()` + `invoke_control()`):** Exposes every interactive control in the live OpenUI tree (`Button`, `Switch`, `Checkbox`, `Radio`, `Select`, `Chip`, `OptionCard`, `Tab`, `Slider`, `TextInput`, `DatePicker`) as structured `AgentSnapshot` JSON and drives them programmatically with `ControlAction` (`Click`, `Toggle`, `SetBool`, `SetString`, `SetNumber`, `SelectOption`) — both headless on `OpenUIRuntime` for automated testing/AI agents and live inside `OpenUIRenderer` via the **"Agent Auto-Step"** button in the Perf HUD.
+- **Two-Way `AgentHandle` (`agent_snapshot()` + `invoke_control()`):** Exposes every visible interactive control in the live OpenUI tree (`Button`, `Switch`, `Checkbox`, `RadioGroup`, `Select`, `Chips`, `OptionCards`, `Tabs`, `Accordion`, `Slider`, `Input`, `TextArea`, `DatePicker`) as structured `AgentSnapshot` JSON and drives them programmatically with `ControlAction` (`Click`, `Toggle`, `SetValue(Value)`, `Select(String)`) — both headless on `OpenUIRuntime` for automated testing/AI agents and live inside `OpenUIRenderer` via the **"Agent Auto-Step"** button in the Perf HUD.
 - **4 GPU-Native Derived Extra Components (`#[derive(OpenUIComponent)]`):** Opt-in extras (`Heatmap`, `Gauge`, `DiffBlock`, `Timeline`) registered via `ComponentRegistry::register_extras(&mut self)` — keeping `ComponentRegistry::with_standard_components()` cleanly at `82/82` while proving the public derive macro ergonomics end to end.
-- **Security & Robustness Hardening (Thermos Pass):** Parser recursion depth caps, DAG node-budget protection against billion-laughs expansion, strict total-order `@Sort` on mixed/NaN values, `@OpenUrl` scheme allowlist (`https://`/`http://`/`mailto:` only), HTTPS-by-default SSE transport with redacted `Debug` API keys, strict numeric derive decoders, and modular `<1,000`-LOC source files across the entire workspace.
+- **Security & Robustness Hardening (Thermos Pass):** Parser nesting and iterative chain depth caps, DAG node/string/action-step budget protection against exponential expansion, UTF-8 safe hex/CSS color parsing, strict total-order `@Sort` on mixed/NaN values, `@OpenUrl` scheme allowlist (`https://`/`http://` only), strict RFC 3986 SSE endpoint validation with HTTPS-by-default, body timeouts, and redacted `Debug` API keys, strict numeric derive decoders, and modular `<1,000`-LOC source files across the entire workspace.
 
 ---
 
@@ -103,19 +103,19 @@ let terminal = Theme::preset(DesignSystemId::BloombergTerminal);
 Inspect every interactive control in a live OpenUI Lang tree and drive state transitions programmatically without clicking pixels:
 
 ```rust
-use gpui_openui::{ControlAction, OpenUIRuntime};
+use gpui_openui::{ControlAction, OpenUIRuntime, Value};
 
-let mut rt = OpenUIRuntime::new();
-rt.load_source(openui_program);
+let mut rt = OpenUIRuntime::with_builtins();
+rt.set_source(openui_program);
 
 let snapshot = rt.agent_snapshot();
 for ctrl in &snapshot.controls {
-    println!("[{}] {:?}: {} = {:?}", ctrl.id, ctrl.role, ctrl.label, ctrl.current_value);
+    println!("[{}] {:?}: {} = {:?}", ctrl.id, ctrl.role, ctrl.label, ctrl.value);
 }
 
-// Drive a switch, button, tab, select, slider, or text input by ID or label:
+// Drive a switch, button, tab, select, slider, or text input by ID, $state key, or label:
 let outcome = rt.invoke_control("At-Risk Deals Only", ControlAction::Toggle)?;
-assert_eq!(outcome.state_snapshot.get("focusRisk"), Some(&serde_json::json!(true)));
+assert_eq!(outcome.updated_state.get("focusRisk"), Some(&Value::Bool(true)));
 ```
 
 `OpenUIRenderer` exposes the exact same `agent_snapshot()` and `invoke_control(...)` methods on the live GPUI entity, wired to the **"Agent Auto-Step"** button inside the Perf HUD.
@@ -165,10 +165,10 @@ fn register_custom(registry: &mut ComponentRegistry) {
 
 | Component | GPU Rendering | OpenUI Signature |
 | --- | --- | --- |
-| **`Heatmap`** | Continuous perceptual color ramp (`Thermal` / `Emerald` / `Accent`) + value labels & legend | `Heatmap(title, xLabels, yLabels, values, palette?, unit?)` |
-| **`Gauge`** | Semicircular GPUI `PathBuilder` vector arc + outer threshold bands + tip indicator | `Gauge(label, value, min?, max?, unit?, subtitle?, tone?)` |
+| **`Heatmap`** | Continuous perceptual color ramp (`Thermal` / `Emerald` / `Accent`) + value labels & legend | `Heatmap(title, rows, columns, values, palette?, unit?)` |
+| **`Gauge`** | Semicircular GPUI vector arc + outer threshold bands + tip indicator | `Gauge(label, value, min?, max?, unit?, subtitle?, tone?)` |
 | **`DiffBlock`** | Unified monospace syntax-colored patch viewer (`+` / `-` / `@@` hunks & counts) | `DiffBlock(filename, patch, language?)` |
-| **`Timeline`** | Vertical event rail with connecting line, status nodes (`Done`/`Active`/`Warning`/`Error`), badges & timestamps | `Timeline(title?, items)` |
+| **`Timeline`** | Vertical event rail with connecting line, status nodes (`Done`/`Active`/`Warning`/`Error`), badges & timestamps | `Timeline(items, density?)` |
 
 ---
 

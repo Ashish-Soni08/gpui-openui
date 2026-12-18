@@ -142,3 +142,127 @@ chips = Chips("tags", [ChipItem("alpha", "Alpha"), ChipItem("beta", "Beta", null
         Err(AgentError::ControlDisabled(_))
     ));
 }
+
+#[test]
+fn agent_handle_enforces_empty_target_disabled_options_multi_mode_and_visibility() {
+    // 1. Empty/whitespace target must not match control #0; disabled options rejected on SetValue & Click
+    let src = r#"
+root = Stack([btn, chips, multiChips, cbGroup, acc, modal, tabs])
+$tags = "alpha"
+$multi = ["a"]
+$checks = {a: true}
+$open = false
+$tab = "t1"
+btn = Button("First Button", @ToAssistant("first"))
+chips = Chips("tags", [ChipItem("alpha", "Alpha"), ChipItem("beta", "Beta", null, true)], "single", $tags)
+multiChips = Chips("multi", [ChipItem("a", "A"), ChipItem("b", "B"), ChipItem("c", "C", null, true)], "multi", $multi)
+cbGroup = CheckBoxGroup("checks", [CheckBoxItem("A", "", "a", true)], null, $checks)
+acc = Accordion([AccordionItem("s1", "Sec 1", [Button("Inside Acc", @ToAssistant("acc"))]), AccordionItem("s2", "Sec 2", [Button("Collapsed Acc", @ToAssistant("acc2"))])])
+modal = Modal("Danger", $open, [Button("Delete All", @ToAssistant("delete"))])
+tabs = Tabs([TabItem("t1", "Tab 1", [Button("Visible Tab Btn", @ToAssistant("t1"))]), TabItem("t2", "Tab 2", [Button("Hidden Tab Btn", @ToAssistant("t2"))])], $tab)
+"#;
+    let mut rt = OpenUIRuntime::with_builtins();
+    rt.set_source(src);
+
+    // Empty / whitespace target rejected
+    assert!(matches!(
+        rt.invoke_control("", ControlAction::Click),
+        Err(AgentError::ControlNotFound(_))
+    ));
+    assert!(matches!(
+        rt.invoke_control("   ", ControlAction::Click),
+        Err(AgentError::ControlNotFound(_))
+    ));
+
+    // Disabled option rejected on SetValue and skipped on Click
+    assert!(matches!(
+        rt.invoke_control(
+            "tags",
+            ControlAction::SetValue(Value::String("beta".into()))
+        ),
+        Err(AgentError::ControlDisabled(_))
+    ));
+    let out_click = rt
+        .invoke_control("tags", ControlAction::Click)
+        .expect("click skips disabled option");
+    assert_eq!(
+        out_click.updated_state.get("tags"),
+        Some(&Value::String("alpha".into()))
+    );
+
+    // Multi-select Chips preserves Value::Array on Click/Toggle and rejects disabled option in SetValue
+    let out_multi = rt
+        .invoke_control("multi", ControlAction::Click)
+        .expect("multi click preserves array");
+    assert!(matches!(
+        out_multi.updated_state.get("multi"),
+        Some(Value::Array(arr)) if arr.len() == 2
+    ));
+    assert!(matches!(
+        rt.invoke_control(
+            "multi",
+            ControlAction::SetValue(Value::Array(vec![Value::String("c".into())]))
+        ),
+        Err(AgentError::ControlDisabled(_))
+    ));
+
+    // CheckBoxGroup rejects non-object SetValue
+    assert!(matches!(
+        rt.invoke_control("checks", ControlAction::SetValue(Value::Number(1.0))),
+        Err(AgentError::UnsupportedAction { .. })
+    ));
+
+    // Hidden Modal, inactive Tab, and collapsed Accordion controls are NOT visible or invocable
+    assert!(matches!(
+        rt.invoke_control("Delete All", ControlAction::Click),
+        Err(AgentError::ControlNotFound(_))
+    ));
+    assert!(matches!(
+        rt.invoke_control("Hidden Tab Btn", ControlAction::Click),
+        Err(AgentError::ControlNotFound(_))
+    ));
+    assert!(matches!(
+        rt.invoke_control("Collapsed Acc", ControlAction::Click),
+        Err(AgentError::ControlNotFound(_))
+    ));
+    assert!(
+        rt.invoke_control("Visible Tab Btn", ControlAction::Click)
+            .is_ok()
+    );
+
+    // Accordion collapses active section when selected again (matches GPUI layout behavior)
+    let out_acc = rt
+        .invoke_control("acc", ControlAction::Select("s1".into()))
+        .expect("collapse open accordion section");
+    assert_eq!(
+        out_acc.updated_state.get("__acc_acc"),
+        Some(&Value::String(String::new()))
+    );
+    assert!(matches!(
+        rt.invoke_control("Inside Acc", ControlAction::Click),
+        Err(AgentError::ControlNotFound(_))
+    ));
+}
+
+#[test]
+fn readme_agent_handle_snippet_compiles_and_passes() -> Result<(), AgentError> {
+    let openui_program = r#"
+root = Stack([Switch("At-Risk Deals Only", $focusRisk)])
+$focusRisk = false
+"#;
+    let mut rt = OpenUIRuntime::with_builtins();
+    rt.set_source(openui_program);
+
+    let snapshot = rt.agent_snapshot();
+    assert!(!snapshot.controls.is_empty());
+    for ctrl in &snapshot.controls {
+        let _ = (&ctrl.id, ctrl.role, &ctrl.label, &ctrl.value);
+    }
+
+    let outcome = rt.invoke_control("At-Risk Deals Only", ControlAction::Toggle)?;
+    assert_eq!(
+        outcome.updated_state.get("focusRisk"),
+        Some(&Value::Bool(true))
+    );
+    Ok(())
+}

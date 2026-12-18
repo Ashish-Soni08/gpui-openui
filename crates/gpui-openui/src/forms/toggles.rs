@@ -166,13 +166,13 @@ fn render_toggle_group(
         .gap(px(if kind == ToggleKind::Switch { 8.0 } else { 6.0 }))
         .when(kind == ToggleKind::Switch && variant == "card", |s| {
             s.p(px(12.0))
-                .rounded(px(9.0))
+                .rounded(px(t.radius_md))
                 .bg(t.bg_surface)
                 .border_1()
                 .border_color(t.border)
         })
         .when(kind == ToggleKind::Switch && variant == "sunk", |s| {
-            s.p(px(12.0)).rounded(px(9.0)).bg(t.bg_subtle)
+            s.p(px(12.0)).rounded(px(t.radius_md)).bg(t.bg_subtle)
         });
 
     for (slot, spec) in specs.into_iter().enumerate() {
@@ -327,7 +327,7 @@ pub(crate) fn render_check_square(checked: bool, ctx: &RenderContext<'_>) -> gpu
         .mt(px(1.0))
         .w(px(17.0))
         .h(px(17.0))
-        .rounded(px(4.0))
+        .rounded(px(t.radius_sm.min(4.0)))
         .flex()
         .items_center()
         .justify_center()

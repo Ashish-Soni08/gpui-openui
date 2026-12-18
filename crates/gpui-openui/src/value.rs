@@ -38,8 +38,6 @@ pub struct ElementNode {
     pub id: Option<String>,
     /// Positional arguments mapped to named props via `ComponentRegistry` (or `arg0`, `arg1` fallback).
     pub props: IndexMap<String, Value>,
-    /// Raw positional arguments preserved for custom renderers that inspect positions.
-    pub raw_args: Vec<Value>,
     /// Whether this node came from an incomplete trailing statement during streaming.
     pub partial: bool,
 }

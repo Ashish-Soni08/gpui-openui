@@ -109,7 +109,18 @@ pub(crate) fn wrap_with_validation(
     current_value: &Value,
     ctx: &RenderContext<'_>,
 ) -> AnyElement {
-    let Some(err) = field_validation_error(node, current_value) else {
+    wrap_with_validation_error(control, field_validation_error(node, current_value), ctx)
+}
+
+/// Wrap `control` with an inline validation error message when `err` is `Some(...)`,
+/// allowing callers that already computed `field_validation_error` for border styling
+/// to avoid running validation twice per frame.
+pub(crate) fn wrap_with_validation_error(
+    control: AnyElement,
+    err: Option<String>,
+    ctx: &RenderContext<'_>,
+) -> AnyElement {
+    let Some(err) = err else {
         return control;
     };
 

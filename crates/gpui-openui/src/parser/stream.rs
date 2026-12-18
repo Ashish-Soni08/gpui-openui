@@ -41,7 +41,24 @@ impl StreamingParser {
     pub fn apply_patch(&mut self, patch_source: &str) -> &ParseResult {
         let patch = parse(patch_source);
         let merged = merge_programs(&self.last_result.program, &patch.program);
-        self.buffer = format_program(&merged);
+        let mut buf = format_program(&merged);
+        if let Some(ctx) = &merged.host_context
+            && let Ok(ctx_json) = serde_json::to_string(ctx)
+        {
+            if !buf.is_empty() && !buf.ends_with('\n') {
+                buf.push('\n');
+            }
+            buf.push_str("]]>openui:context\n");
+            buf.push_str(&ctx_json);
+            buf.push('\n');
+        }
+        if merged.has_end_marker {
+            if !buf.is_empty() && !buf.ends_with('\n') {
+                buf.push('\n');
+            }
+            buf.push_str("]]>openui:end\n");
+        }
+        self.buffer = buf;
         let (unresolved, orphaned) = analysis::analyze_references(&merged);
         let statement_count = merged.statements.len();
         self.last_result = ParseResult {

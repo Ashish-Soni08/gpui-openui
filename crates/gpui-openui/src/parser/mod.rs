@@ -118,19 +118,23 @@ impl<'a> Parser<'a> {
         )
     }
 
+    fn record_depth_exceeded(&mut self) {
+        if !self.depth_exceeded {
+            self.depth_exceeded = true;
+            let line = self.peek().map(|t| t.line);
+            self.errors.push(ParseError::simple(
+                ErrorCode::SyntaxError,
+                format!("Maximum expression nesting depth ({MAX_PARSE_DEPTH}) exceeded"),
+                None,
+                line,
+            ));
+        }
+        self.skip_to_next_line();
+    }
+
     fn enter_depth(&mut self) -> bool {
         if self.depth >= MAX_PARSE_DEPTH {
-            if !self.depth_exceeded {
-                self.depth_exceeded = true;
-                let line = self.peek().map(|t| t.line);
-                self.errors.push(ParseError::simple(
-                    ErrorCode::SyntaxError,
-                    format!("Maximum expression nesting depth ({MAX_PARSE_DEPTH}) exceeded"),
-                    None,
-                    line,
-                ));
-            }
-            self.skip_to_next_line();
+            self.record_depth_exceeded();
             return false;
         }
         self.depth += 1;
@@ -271,9 +275,14 @@ impl<'a> Parser<'a> {
             return Expr::Null;
         }
         let mut lhs = self.parse_unary();
+        let mut chain_len = 0usize;
 
         loop {
             if self.depth_exceeded {
+                break;
+            }
+            if self.depth + chain_len >= MAX_PARSE_DEPTH {
+                self.record_depth_exceeded();
                 break;
             }
             let saved = self.pos;
@@ -328,6 +337,7 @@ impl<'a> Parser<'a> {
                     then_branch: Box::new(then_branch),
                     else_branch: Box::new(else_branch),
                 };
+                chain_len += 1;
                 continue;
             }
 
@@ -349,6 +359,7 @@ impl<'a> Parser<'a> {
                 left: Box::new(lhs),
                 right: Box::new(rhs),
             };
+            chain_len += 1;
         }
 
         self.leave_depth();
@@ -408,6 +419,7 @@ impl<'a> Parser<'a> {
 
     fn parse_postfix(&mut self) -> Expr {
         let mut expr = self.parse_primary();
+        let mut chain_len = 0usize;
 
         loop {
             if self.depth_exceeded {
@@ -415,6 +427,11 @@ impl<'a> Parser<'a> {
             }
             match self.peek_kind() {
                 Some(TokenKind::Dot) => {
+                    chain_len += 1;
+                    if self.depth + chain_len >= MAX_PARSE_DEPTH {
+                        self.record_depth_exceeded();
+                        break;
+                    }
                     self.pos += 1;
                     match self.peek_kind().cloned() {
                         Some(TokenKind::Ident(field)) => {
@@ -452,6 +469,11 @@ impl<'a> Parser<'a> {
                     }
                 }
                 Some(TokenKind::LBracket) => {
+                    chain_len += 1;
+                    if self.depth + chain_len >= MAX_PARSE_DEPTH {
+                        self.record_depth_exceeded();
+                        break;
+                    }
                     self.pos += 1;
                     self.skip_newlines();
                     let index = if self.peek().is_none() || self.at_statement_start() {
