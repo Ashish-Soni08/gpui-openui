@@ -143,6 +143,13 @@ impl OpenUIRenderer {
         Self::new(ComponentRegistry::with_builtins(), theme, cx)
     }
 
+    /// Create a new `OpenUIRenderer` preloaded with all 82 standard components plus the 4 GPU extras.
+    pub fn with_builtins_and_extras(theme: Theme, cx: &mut Context<Self>) -> Self {
+        let mut reg = ComponentRegistry::with_builtins();
+        reg.register_extras();
+        Self::new(reg, theme, cx)
+    }
+
     pub fn set_empty_state_message(&mut self, message: impl Into<String>) {
         self.empty_state_message = message.into();
     }
@@ -239,6 +246,45 @@ impl OpenUIRenderer {
         self.store.set(name, value);
         self.reevaluate();
         cx.notify();
+    }
+
+    /// Produce a structured semantic snapshot of all interactive controls & live `$state` for
+    /// embedded AI agents or headless integration tests.
+    pub fn agent_snapshot(&self) -> crate::agent::AgentSnapshot {
+        crate::agent::build_agent_snapshot(&self.eval, &self.store)
+    }
+
+    /// Programmatically operate an interactive control by `id`, `state_key`, or case-insensitive
+    /// `label`, running the exact same `$state` + `@Action` + re-evaluation pipeline as a click.
+    pub fn invoke_control(
+        &mut self,
+        target: &str,
+        action: crate::agent::ControlAction,
+        cx: &mut Context<Self>,
+    ) -> Result<crate::agent::AgentActionOutcome, crate::agent::AgentError> {
+        let program = self.parser.result().program.clone();
+        let start = Instant::now();
+        let outcome = crate::agent::invoke_control_internal(
+            target,
+            action,
+            &program,
+            &self.registry,
+            &mut self.store,
+            &self.tools,
+            &mut self.eval,
+        )?;
+        self.last_eval_us = start.elapsed().as_micros() as u64;
+        for ev in &outcome.emitted_actions {
+            if let Some(cb) = &self.on_host_action {
+                cb(ev);
+            }
+            self.action_log.push_back(ev.clone());
+            if self.action_log.len() > MAX_ACTION_LOG_LEN {
+                self.action_log.pop_front();
+            }
+        }
+        cx.notify();
+        Ok(outcome)
     }
 
     pub fn source(&self) -> &str {

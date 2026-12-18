@@ -5,7 +5,7 @@ use gpui_openui::{
 use indexmap::IndexMap;
 
 fn main() {
-    let registry = ComponentRegistry::with_builtins();
+    let registry = ComponentRegistry::with_standard_components();
     let mut by_group: IndexMap<&str, Vec<(&str, bool, String)>> = IndexMap::new();
 
     let mut passed = 0usize;

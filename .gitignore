@@ -1,6 +1,7 @@
 /target
 Cargo.lock
 *.png
+!assets/*.png
 *.mp4
 *.bundle
 *.zip

@@ -218,7 +218,7 @@ fn render_card(node: &ElementNode, window: &mut Window, ctx: &RenderContext<'_>)
         .bg(bg)
         .border_1()
         .border_color(t.border)
-        .rounded(px(10.0));
+        .rounded(px(t.radius_lg));
 
     d = if is_row { d.flex_row() } else { d.flex_col() };
     d = append_value_children(d, node.prop("children"), window, ctx, is_row);

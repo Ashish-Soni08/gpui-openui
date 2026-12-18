@@ -1,5 +1,5 @@
 mod cartesian;
-mod geometry;
+pub(crate) mod geometry;
 mod inline;
 mod polar;
 

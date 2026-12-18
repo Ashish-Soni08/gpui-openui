@@ -318,7 +318,7 @@ fn render_stat(node: &ElementNode, _window: &mut Window, ctx: &RenderContext<'_>
         .bg(t.bg_surface)
         .border_1()
         .border_color(t.border)
-        .rounded(px(10.0))
+        .rounded(px(t.radius_lg))
         .child(
             div()
                 .text_size(px(12.0))

@@ -83,25 +83,25 @@ impl SseClientConfig {
                 provider: LlmProvider::OpenUIGateway,
                 key_var: "THESYS_API_KEY",
                 url_var: "OPENUI_GATEWAY_URL",
-                default_url: "https://api.thesys.dev/v1/embed/chat/completions",
+                default_url: "https://api.thesys.dev/v1",
                 model_var: "OPENUI_MODEL",
-                default_model: "c1/anthropic/claude-sonnet-4/v-20250617",
+                default_model: "openai/gpt-5",
             },
             ProviderEnvSpec {
                 provider: LlmProvider::NebiusTokenFactory,
                 key_var: "NEBIUS_API_KEY",
                 url_var: "NEBIUS_API_URL",
-                default_url: "https://api.tokenfactory.nebius.com/v1/chat/completions",
+                default_url: "https://api.tokenfactory.nebius.com/v1",
                 model_var: "NEBIUS_MODEL",
-                default_model: "Qwen/Qwen3-235B-A22B-Instruct-2507",
+                default_model: "deepseek-ai/DeepSeek-V4.1-Flash-1017",
             },
             ProviderEnvSpec {
                 provider: LlmProvider::OpenAI,
                 key_var: "OPENAI_API_KEY",
                 url_var: "OPENAI_API_URL",
-                default_url: "https://api.openai.com/v1/chat/completions",
+                default_url: "https://api.openai.com/v1",
                 model_var: "OPENAI_MODEL",
-                default_model: "gpt-4.1-mini",
+                default_model: "gpt-4.1",
             },
         ];
 
@@ -130,6 +130,17 @@ impl SseClientConfig {
             }
         }
         None
+    }
+
+    /// Resolve the concrete OpenAI-compatible `/chat/completions` POST URL whether
+    /// `endpoint` is a base URL (e.g. `https://api.openai.com/v1`) or a full path.
+    pub fn chat_completions_url(&self) -> String {
+        let trimmed = self.endpoint.trim().trim_end_matches('/');
+        if trimmed.ends_with("/chat/completions") {
+            trimmed.to_string()
+        } else {
+            format!("{trimmed}/chat/completions")
+        }
     }
 
     /// Validate that `endpoint` satisfies HTTPS-only transport policy (allowing explicit loopback
@@ -194,8 +205,9 @@ pub fn stream_chat_completion(
             ]
         });
 
+        let post_url = config.chat_completions_url();
         let response = agent
-            .post(config.endpoint.trim())
+            .post(&post_url)
             .header(
                 "Authorization",
                 &format!("Bearer {}", config.api_key.trim()),

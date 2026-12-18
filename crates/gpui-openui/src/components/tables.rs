@@ -123,7 +123,7 @@ fn render_table_inner(node: &ElementNode, ctx: &RenderContext<'_>, editable: boo
         .flex_col()
         .w_full()
         .min_w_0()
-        .rounded(px(8.0))
+        .rounded(px(t.radius_md))
         .border_1()
         .border_color(t.border)
         .bg(t.bg_surface)

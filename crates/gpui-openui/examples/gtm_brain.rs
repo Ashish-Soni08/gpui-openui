@@ -1,11 +1,13 @@
 mod common;
 
 use gpui::{Context, Entity, FontWeight, Render, SharedString, Window, div, prelude::*, px};
-use gpui_openui::{OpenUIRenderer, StreamSpeed, Theme, ThemeMode, stream_demo_program};
+use gpui_openui::{
+    DesignSystemId, OpenUIRenderer, StreamSpeed, Theme, ThemeMode, stream_demo_program,
+};
 
 use common::{
     ExampleCliArgs, InspectorConfig, StreamController, launch_example_window,
-    render_streaming_inspector,
+    render_design_system_bar, render_streaming_inspector, run_agent_auto_step,
 };
 
 struct GtmViewPreset {
@@ -80,37 +82,56 @@ pathsCard = Card([ListBlock(@Each(shown, "p", ListItem(p.contact + " · " + p.ro
 struct GtmBrainApp {
     renderer: Entity<OpenUIRenderer>,
     streams: StreamController,
-    theme_mode: ThemeMode,
+    design_system: DesignSystemId,
     view_idx: usize,
     inspector: bool,
     speed: StreamSpeed,
+    agent_step_idx: usize,
+    agent_note: Option<String>,
 }
 
 impl GtmBrainApp {
     fn new(cli: ExampleCliArgs, cx: &mut Context<Self>) -> Self {
-        let theme = Theme::from_mode(cli.theme_mode);
+        let theme = Theme::preset(cli.design_system);
         let renderer = cx.new(|cx| OpenUIRenderer::with_builtins(theme, cx));
         let mut app = Self {
             renderer,
             streams: StreamController::new(),
-            theme_mode: cli.theme_mode,
+            design_system: cli.design_system,
             view_idx: cli.preset_idx,
             inspector: cli.inspector_open,
             speed: cli.speed,
+            agent_step_idx: 0,
+            agent_note: None,
         };
         app.load_view(cli.preset_idx, cx);
         app
     }
 
     fn theme(&self) -> Theme {
-        Theme::from_mode(self.theme_mode)
+        Theme::preset(self.design_system)
+    }
+
+    fn set_design_system(&mut self, ds: DesignSystemId, cx: &mut Context<Self>) {
+        self.design_system = ds;
+        let next = self.theme();
+        self.renderer.update(cx, |r, cx| r.set_theme(next, cx));
+        cx.notify();
     }
 
     fn load_view(&mut self, idx: usize, cx: &mut Context<Self>) {
         self.view_idx = idx % GTM_PRESETS.len();
+        self.agent_step_idx = 0;
+        self.agent_note = None;
         let rx = stream_demo_program(GTM_PRESETS[self.view_idx].source, self.speed);
         self.streams
             .consume(self.renderer.clone(), rx, |_app, _err| {}, cx);
+    }
+
+    fn agent_step(&mut self, cx: &mut Context<Self>) {
+        let note = run_agent_auto_step(&self.renderer, &mut self.agent_step_idx, cx);
+        self.agent_note = Some(note);
+        cx.notify();
     }
 }
 
@@ -124,7 +145,7 @@ impl Render for GtmBrainApp {
             .items_center()
             .gap(px(4.0))
             .p(px(3.0))
-            .rounded(px(8.0))
+            .rounded(px(t.radius_md))
             .bg(t.bg_canvas)
             .border_1()
             .border_color(t.border);
@@ -137,7 +158,7 @@ impl Render for GtmBrainApp {
                     .cursor_pointer()
                     .px(px(10.0))
                     .py(px(5.0))
-                    .rounded(px(6.0))
+                    .rounded(px(t.radius_sm))
                     .text_size(px(12.0))
                     .font_weight(FontWeight::MEDIUM)
                     .when(active, |s| {
@@ -159,7 +180,7 @@ impl Render for GtmBrainApp {
             .flex()
             .flex_row()
             .w_full()
-            .h(px(54.0))
+            .h(px(50.0))
             .px(px(16.0))
             .items_center()
             .justify_between()
@@ -176,7 +197,7 @@ impl Render for GtmBrainApp {
                         div()
                             .w(px(24.0))
                             .h(px(24.0))
-                            .rounded(px(6.0))
+                            .rounded(px(t.radius_sm))
                             .bg(t.accent)
                             .flex()
                             .items_center()
@@ -218,7 +239,7 @@ impl Render for GtmBrainApp {
                             .cursor_pointer()
                             .px(px(10.0))
                             .py(px(5.0))
-                            .rounded(px(6.0))
+                            .rounded(px(t.radius_sm))
                             .bg(t.bg_elevated)
                             .border_1()
                             .border_color(t.border_strong)
@@ -236,27 +257,32 @@ impl Render for GtmBrainApp {
                             .cursor_pointer()
                             .px(px(10.0))
                             .py(px(5.0))
-                            .rounded(px(6.0))
+                            .rounded(px(t.radius_sm))
                             .bg(t.bg_elevated)
                             .border_1()
                             .border_color(t.border_strong)
                             .text_size(px(12.0))
                             .text_color(t.text_primary)
                             .on_click(cx.listener(|app, _, _, cx| {
-                                app.theme_mode = match app.theme_mode {
-                                    ThemeMode::Dark => ThemeMode::Light,
-                                    ThemeMode::Light => ThemeMode::Dark,
+                                let next = match app.theme().mode {
+                                    ThemeMode::Dark => DesignSystemId::ShadcnPaper,
+                                    ThemeMode::Light => DesignSystemId::CatppuccinMocha,
                                 };
-                                let next = app.theme();
-                                app.renderer.update(cx, |r, cx| r.set_theme(next, cx));
-                                cx.notify();
+                                app.set_design_system(next, cx);
                             }))
-                            .child(match self.theme_mode {
+                            .child(match t.mode {
                                 ThemeMode::Dark => "Light",
                                 ThemeMode::Light => "Dark",
                             }),
                     ),
             );
+
+        let ds_bar = render_design_system_bar(
+            self.design_system,
+            &t,
+            |app: &mut Self, ds, cx| app.set_design_system(ds, cx),
+            cx,
+        );
 
         let mut split = div().flex().flex_row().flex_1().min_h_0().w_full().child(
             div()
@@ -278,6 +304,7 @@ impl Render for GtmBrainApp {
         );
 
         if self.inspector {
+            let on_step = cx.listener(|app, _ev, _window, cx| app.agent_step(cx));
             let r = self.renderer.read(cx);
             split = split.child(render_streaming_inspector(
                 r,
@@ -289,10 +316,12 @@ impl Render for GtmBrainApp {
                     state_heading: "Live Reactive $state",
                     show_action_log: false,
                     footer_note: Some("Dual-Target Proof: This exact OpenUI Lang 1.0 stream renders natively here in Rust GPUI (0ms JS) and in Next.js (`Ashish-Soni08/gtm-brain`)."),
-                    width_px: 360.0,
-                    max_lines: 9,
+                    agent_note: self.agent_note.as_deref(),
+                    width_px: 368.0,
+                    max_lines: 7,
                     max_line_chars: 36,
                 },
+                Some(Box::new(on_step)),
             ));
         }
 
@@ -303,6 +332,7 @@ impl Render for GtmBrainApp {
             .bg(t.bg_canvas)
             .text_color(t.text_primary)
             .child(top_bar)
+            .child(ds_bar)
             .child(split)
     }
 }
