@@ -5,45 +5,49 @@ use gpui::{
     prelude::*, px,
 };
 use gpui_openui::{
-    DEMO_PRESETS, OpenUIRenderer, PromptOptions, SseClientConfig, StreamSpeed, Theme, ThemeMode,
-    stream_chat_completion, stream_demo_program,
+    DEMO_PRESETS, DesignSystemId, OpenUIRenderer, PromptOptions, SseClientConfig, StreamSpeed,
+    Theme, ThemeMode, stream_chat_completion, stream_demo_program,
 };
 
 use common::{
     ExampleCliArgs, InspectorConfig, StreamController, launch_example_window,
-    render_streaming_inspector,
+    render_design_system_bar, render_streaming_inspector, run_agent_auto_step,
 };
 
 struct DemoApp {
     renderer: Entity<OpenUIRenderer>,
     streams: StreamController,
-    theme_mode: ThemeMode,
+    design_system: DesignSystemId,
     preset_idx: usize,
     inspector_open: bool,
     speed: StreamSpeed,
     provider: Option<SseClientConfig>,
     prompt_text: String,
     status_banner: Option<String>,
+    agent_step_idx: usize,
+    agent_note: Option<String>,
     focus_handle: FocusHandle,
 }
 
 impl DemoApp {
     fn new(cli: ExampleCliArgs, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let theme = Theme::from_mode(cli.theme_mode);
-        let renderer = cx.new(|cx| OpenUIRenderer::with_builtins(theme, cx));
+        let theme = Theme::preset(cli.design_system);
+        let renderer = cx.new(|cx| OpenUIRenderer::with_builtins_and_extras(theme, cx));
         let focus_handle = cx.focus_handle();
         focus_handle.focus(window, cx);
 
         let mut app = Self {
             renderer,
             streams: StreamController::new(),
-            theme_mode: cli.theme_mode,
+            design_system: cli.design_system,
             preset_idx: cli.preset_idx,
             inspector_open: cli.inspector_open,
             speed: cli.speed,
             provider: SseClientConfig::from_env(),
             prompt_text: String::new(),
             status_banner: None,
+            agent_step_idx: 0,
+            agent_note: None,
             focus_handle,
         };
 
@@ -52,12 +56,29 @@ impl DemoApp {
     }
 
     fn theme(&self) -> Theme {
-        Theme::from_mode(self.theme_mode)
+        Theme::preset(self.design_system)
+    }
+
+    fn set_design_system(&mut self, ds: DesignSystemId, cx: &mut Context<Self>) {
+        self.design_system = ds;
+        let next = self.theme();
+        self.renderer.update(cx, |r, cx| r.set_theme(next, cx));
+        cx.notify();
+    }
+
+    fn toggle_polarity(&mut self, cx: &mut Context<Self>) {
+        let next = match self.theme().mode {
+            ThemeMode::Dark => DesignSystemId::ShadcnPaper,
+            ThemeMode::Light => DesignSystemId::ShadcnZincDark,
+        };
+        self.set_design_system(next, cx);
     }
 
     fn start_preset(&mut self, idx: usize, cx: &mut Context<Self>) {
         self.preset_idx = idx % DEMO_PRESETS.len();
         self.status_banner = None;
+        self.agent_step_idx = 0;
+        self.agent_note = None;
         let preset = DEMO_PRESETS[self.preset_idx];
         let rx = stream_demo_program(preset.source, self.speed);
         self.streams.consume(
@@ -66,6 +87,12 @@ impl DemoApp {
             |app, err| app.status_banner = Some(err),
             cx,
         );
+    }
+
+    fn agent_step(&mut self, cx: &mut Context<Self>) {
+        let note = run_agent_auto_step(&self.renderer, &mut self.agent_step_idx, cx);
+        self.agent_note = Some(note);
+        cx.notify();
     }
 
     fn submit_prompt(&mut self, cx: &mut Context<Self>) {
@@ -95,7 +122,15 @@ impl DemoApp {
             );
         } else {
             let lower = prompt.to_lowercase();
-            let source = if lower.contains("incident")
+            let source = if lower.contains("extra")
+                || lower.contains("heatmap")
+                || lower.contains("gauge")
+                || lower.contains("diff")
+                || lower.contains("timeline")
+            {
+                self.preset_idx = 4;
+                DEMO_PRESETS[4].source.to_string()
+            } else if lower.contains("incident")
                 || lower.contains("outage")
                 || lower.contains("triage")
             {
@@ -116,7 +151,6 @@ impl DemoApp {
                 self.preset_idx = 0;
                 DEMO_PRESETS[0].source.to_string()
             } else {
-                // Use JSON string serialization so backslashes, quotes, and newlines are escaped safely.
                 let title_lit = serde_json::to_string(&format!("Generated View: {prompt}"))
                     .unwrap_or_else(|_| "\"Generated View\"".into());
                 let confirm_lit =
@@ -126,7 +160,7 @@ impl DemoApp {
                     r#"root = Stack([hero, metrics, chartCard, actions], "col", "m")
 $confirmed = false
 hero = Card([CardHeader({title_lit}, "Zero-key Demo Streamer · Set THESYS_API_KEY, NEBIUS_API_KEY, or OPENAI_API_KEY for live LLM generation", Badge($confirmed ? "Confirmed" : "Demo Stream", $confirmed ? "success" : "accent"))], "default", "col", "s")
-metrics = Row([Stat("Parse Latency", "0.14 ms", "Incremental AST", "up"), Stat("Components", "82/82", "Native GPUI", "up"), Stat("Frame Budget", "8.3 ms", "120fps target", "neutral")], "m")
+metrics = Row([Stat("Parse Latency", "0.14 ms", "Incremental AST", "up"), Stat("Components", "82+4", "Native GPUI", "up"), Stat("Frame Budget", "8.3 ms", "120fps target", "neutral")], "m")
 chartCard = Card([CardHeader("Streaming Throughput Comparison", "Tokens parsed per millisecond across payload sizes"), BarChart(["100 tok", "250 tok", "500 tok", "1k tok"], [Series("gpui-openui (rs)", [92, 95, 97, 98])], "grouped", "Stream Size", "Efficiency %", 150)], "default", "col", "m")
 actions = Buttons([Button("Confirm Layout", Action([@Set($confirmed, true), @ToAssistant({confirm_lit})]), "primary"), Button("Reset", @Reset($confirmed), "secondary")], "row")
 "#
@@ -143,16 +177,6 @@ actions = Buttons([Button("Confirm Layout", Action([@Set($confirmed, true), @ToA
                 cx,
             );
         }
-    }
-
-    fn toggle_theme(&mut self, cx: &mut Context<Self>) {
-        self.theme_mode = match self.theme_mode {
-            ThemeMode::Dark => ThemeMode::Light,
-            ThemeMode::Light => ThemeMode::Dark,
-        };
-        let next = self.theme();
-        self.renderer.update(cx, |r, cx| r.set_theme(next, cx));
-        cx.notify();
     }
 
     fn cycle_speed(&mut self, cx: &mut Context<Self>) {
@@ -213,7 +237,7 @@ impl Render for DemoApp {
             .items_center()
             .gap(px(4.0))
             .p(px(3.0))
-            .rounded(px(8.0))
+            .rounded(px(t.radius_md))
             .bg(t.bg_canvas)
             .border_1()
             .border_color(t.border);
@@ -224,9 +248,9 @@ impl Render for DemoApp {
                 div()
                     .id(SharedString::from(format!("preset-btn-{}", preset.id)))
                     .cursor_pointer()
-                    .px(px(10.0))
+                    .px(px(9.0))
                     .py(px(5.0))
-                    .rounded(px(6.0))
+                    .rounded(px(t.radius_sm))
                     .text_size(px(12.0))
                     .font_weight(FontWeight::MEDIUM)
                     .when(active, |s| {
@@ -250,11 +274,11 @@ impl Render for DemoApp {
             .flex()
             .flex_row()
             .w_full()
-            .h(px(54.0))
+            .h(px(50.0))
             .px(px(16.0))
             .items_center()
             .justify_between()
-            .gap(px(12.0))
+            .gap(px(10.0))
             .bg(t.bg_surface)
             .border_b_1()
             .border_color(t.border)
@@ -263,12 +287,12 @@ impl Render for DemoApp {
                     .flex()
                     .flex_row()
                     .items_center()
-                    .gap(px(9.0))
+                    .gap(px(8.0))
                     .child(
                         div()
                             .w(px(24.0))
                             .h(px(24.0))
-                            .rounded(px(6.0))
+                            .rounded(px(t.radius_sm))
                             .bg(t.accent)
                             .flex()
                             .items_center()
@@ -308,13 +332,13 @@ impl Render for DemoApp {
                         div()
                             .id("replay-btn")
                             .cursor_pointer()
-                            .px(px(10.0))
+                            .px(px(9.0))
                             .py(px(5.0))
-                            .rounded(px(6.0))
+                            .rounded(px(t.radius_sm))
                             .bg(t.bg_elevated)
                             .border_1()
                             .border_color(t.border_strong)
-                            .text_size(px(12.0))
+                            .text_size(px(11.5))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(t.text_primary)
                             .hover(|s| s.bg(t.bg_hover))
@@ -328,14 +352,14 @@ impl Render for DemoApp {
                         div()
                             .id("speed-btn")
                             .cursor_pointer()
-                            .px(px(9.0))
+                            .px(px(8.0))
                             .py(px(5.0))
-                            .rounded(px(6.0))
+                            .rounded(px(t.radius_sm))
                             .bg(t.bg_elevated)
                             .border_1()
                             .border_color(t.border_strong)
                             .font_family(t.font_mono)
-                            .text_size(px(11.5))
+                            .text_size(px(11.0))
                             .text_color(t.text_secondary)
                             .hover(|s| s.bg(t.bg_hover).text_color(t.text_primary))
                             .on_click(cx.listener(|app, _ev, _window, cx| {
@@ -347,11 +371,11 @@ impl Render for DemoApp {
                         div()
                             .id("inspector-toggle-btn")
                             .cursor_pointer()
-                            .px(px(10.0))
+                            .px(px(9.0))
                             .py(px(5.0))
-                            .rounded(px(6.0))
+                            .rounded(px(t.radius_sm))
                             .border_1()
-                            .text_size(px(12.0))
+                            .text_size(px(11.5))
                             .font_weight(FontWeight::MEDIUM)
                             .when(self.inspector_open, |s| {
                                 s.bg(t.accent_soft)
@@ -374,25 +398,32 @@ impl Render for DemoApp {
                         div()
                             .id("theme-toggle-btn")
                             .cursor_pointer()
-                            .px(px(10.0))
+                            .px(px(9.0))
                             .py(px(5.0))
-                            .rounded(px(6.0))
+                            .rounded(px(t.radius_sm))
                             .bg(t.bg_elevated)
                             .border_1()
                             .border_color(t.border_strong)
-                            .text_size(px(12.0))
+                            .text_size(px(11.5))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(t.text_primary)
                             .hover(|s| s.bg(t.bg_hover))
                             .on_click(cx.listener(|app, _ev, _window, cx| {
-                                app.toggle_theme(cx);
+                                app.toggle_polarity(cx);
                             }))
-                            .child(match self.theme_mode {
+                            .child(match t.mode {
                                 ThemeMode::Dark => "Light",
                                 ThemeMode::Light => "Dark",
                             }),
                     ),
             );
+
+        let ds_bar = render_design_system_bar(
+            self.design_system,
+            &t,
+            |app: &mut Self, ds, cx| app.set_design_system(ds, cx),
+            cx,
+        );
 
         let mut canvas_inner = div()
             .flex()
@@ -407,7 +438,7 @@ impl Render for DemoApp {
                 div()
                     .px(px(12.0))
                     .py(px(8.0))
-                    .rounded(px(7.0))
+                    .rounded(px(t.radius_sm))
                     .bg(t.info_soft)
                     .border_1()
                     .border_color(t.info)
@@ -437,6 +468,7 @@ impl Render for DemoApp {
             .child(main_canvas);
 
         if self.inspector_open {
+            let on_step = cx.listener(|app, _ev, _window, cx| app.agent_step(cx));
             let r = self.renderer.read(cx);
             let total_lines = r.source().lines().count();
             split = split.child(render_streaming_inspector(
@@ -449,10 +481,12 @@ impl Render for DemoApp {
                     state_heading: "Reactive $state Store",
                     show_action_log: true,
                     footer_note: None,
-                    width_px: 396.0,
-                    max_lines: 10,
-                    max_line_chars: 41,
+                    agent_note: self.agent_note.as_deref(),
+                    width_px: 388.0,
+                    max_lines: 8,
+                    max_line_chars: 40,
                 },
+                Some(Box::new(on_step)),
             ));
         }
 
@@ -472,7 +506,7 @@ impl Render for DemoApp {
             .flex()
             .flex_row()
             .w_full()
-            .h(px(56.0))
+            .h(px(52.0))
             .px(px(16.0))
             .items_center()
             .gap(px(10.0))
@@ -483,7 +517,7 @@ impl Render for DemoApp {
                 div()
                     .px(px(9.0))
                     .py(px(4.0))
-                    .rounded(px(6.0))
+                    .rounded(px(t.radius_sm))
                     .bg(if self.provider.is_some() {
                         t.success_soft
                     } else {
@@ -503,8 +537,8 @@ impl Render for DemoApp {
                     .flex_1()
                     .min_w_0()
                     .px(px(12.0))
-                    .py(px(8.0))
-                    .rounded(px(7.0))
+                    .py(px(7.0))
+                    .rounded(px(t.radius_sm))
                     .bg(t.bg_canvas)
                     .border_1()
                     .border_color(t.border_strong)
@@ -521,8 +555,8 @@ impl Render for DemoApp {
                     .id("submit-prompt-btn")
                     .cursor_pointer()
                     .px(px(14.0))
-                    .py(px(8.0))
-                    .rounded(px(7.0))
+                    .py(px(7.0))
+                    .rounded(px(t.radius_sm))
                     .bg(t.accent)
                     .hover(|s| s.bg(t.accent_hover))
                     .text_size(px(12.5))
@@ -543,6 +577,7 @@ impl Render for DemoApp {
             .bg(t.bg_canvas)
             .text_color(t.text_primary)
             .child(top_bar)
+            .child(ds_bar)
             .child(split)
             .child(bottom_bar)
     }
@@ -550,7 +585,7 @@ impl Render for DemoApp {
 
 fn main() {
     let ids: Vec<&str> = DEMO_PRESETS.iter().map(|p| p.id).collect();
-    let cli = ExampleCliArgs::parse("--preset", &ids, false, StreamSpeed::Normal, 1320.0, 860.0);
+    let cli = ExampleCliArgs::parse("--preset", &ids, false, StreamSpeed::Normal, 1360.0, 900.0);
     launch_example_window("gpui-openui", cli.width, cli.height, move |window, cx| {
         DemoApp::new(cli, window, cx)
     });

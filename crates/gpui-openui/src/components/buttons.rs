@@ -108,7 +108,7 @@ fn render_button(node: &ElementNode, _window: &mut Window, ctx: &RenderContext<'
         .justify_center()
         .px(px(px_x))
         .py(px(px_y))
-        .rounded(px(7.0))
+        .rounded(px(t.radius_sm))
         .bg(bg)
         .border_1()
         .border_color(border)

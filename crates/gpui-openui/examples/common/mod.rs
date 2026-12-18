@@ -3,17 +3,19 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use gpui::{
-    App, Bounds, Context, Entity, FontWeight, Render, Window, WindowBounds, WindowOptions, div,
-    prelude::*, px, size,
+    AnyElement, App, Bounds, ClickEvent, Context, Entity, FontWeight, Render, SharedString, Window,
+    WindowBounds, WindowOptions, div, prelude::*, px, size,
 };
-use gpui_openui::{OpenUIRenderer, StreamEvent, StreamSpeed, Theme, ThemeMode};
+use gpui_openui::{
+    ControlAction, ControlRole, DesignSystemId, OpenUIRenderer, StreamEvent, StreamSpeed, Theme,
+};
 use gpui_platform::application;
 
 /// Shared CLI configuration for native GPUI examples (`demo` and `gtm_brain`).
 #[derive(Debug, Clone)]
 pub struct ExampleCliArgs {
     pub preset_idx: usize,
-    pub theme_mode: ThemeMode,
+    pub design_system: DesignSystemId,
     pub inspector_open: bool,
     pub speed: StreamSpeed,
     pub width: f32,
@@ -31,12 +33,13 @@ impl ExampleCliArgs {
     ) -> Self {
         let mut cfg = Self {
             preset_idx: 0,
-            theme_mode: ThemeMode::Dark,
+            design_system: DesignSystemId::ShadcnZincDark,
             inspector_open: default_inspector,
             speed: default_speed,
             width: default_width,
             height: default_height,
         };
+        let mut explicit_ds = false;
         let args: Vec<String> = env::args().collect();
         let mut i = 1;
         while i < args.len() {
@@ -49,13 +52,22 @@ impl ExampleCliArgs {
                 }
             } else {
                 match arg {
+                    "--design-system" | "--ds" if i + 1 < args.len() => {
+                        i += 1;
+                        if let Some(ds) = DesignSystemId::parse(&args[i]) {
+                            cfg.design_system = ds;
+                            explicit_ds = true;
+                        }
+                    }
                     "--theme" if i + 1 < args.len() => {
                         i += 1;
-                        cfg.theme_mode = if args[i].eq_ignore_ascii_case("light") {
-                            ThemeMode::Light
-                        } else {
-                            ThemeMode::Dark
-                        };
+                        if !explicit_ds {
+                            cfg.design_system = if args[i].eq_ignore_ascii_case("light") {
+                                DesignSystemId::ShadcnZincLight
+                            } else {
+                                DesignSystemId::ShadcnZincDark
+                            };
+                        }
                     }
                     "--inspector" => cfg.inspector_open = true,
                     "--no-inspector" => cfg.inspector_open = false,
@@ -164,6 +176,153 @@ impl StreamController {
     }
 }
 
+/// Programmatically drive the next interactive control via `OpenUIRenderer::invoke_control`,
+/// returning a human-readable summary for the Perf HUD.
+pub fn run_agent_auto_step<V: 'static>(
+    renderer: &Entity<OpenUIRenderer>,
+    step_counter: &mut usize,
+    cx: &mut Context<V>,
+) -> String {
+    let snap = renderer.read(cx).agent_snapshot();
+    let actionable: Vec<_> = snap
+        .controls
+        .iter()
+        .filter(|c| c.enabled && c.role != ControlRole::Form)
+        .collect();
+    if actionable.is_empty() {
+        return "AgentHandle: no interactive controls on screen".into();
+    }
+
+    let picked = actionable[*step_counter % actionable.len()].clone();
+    *step_counter = step_counter.wrapping_add(1);
+
+    let action = match picked.role {
+        ControlRole::Switch | ControlRole::Checkbox => ControlAction::Toggle,
+        ControlRole::Button => ControlAction::Click,
+        ControlRole::Tabs
+        | ControlRole::Select
+        | ControlRole::RadioGroup
+        | ControlRole::Chips
+        | ControlRole::OptionCards
+        | ControlRole::Accordion => ControlAction::Click,
+        ControlRole::Slider => ControlAction::Click,
+        ControlRole::Input | ControlRole::TextArea | ControlRole::DatePicker => {
+            ControlAction::SetValue(gpui_openui::Value::String("agent-verified".into()))
+        }
+        ControlRole::Form => ControlAction::Click,
+    };
+
+    let target = picked
+        .state_key
+        .clone()
+        .unwrap_or_else(|| picked.label.clone());
+
+    let res = renderer.update(cx, |r, cx| r.invoke_control(&target, action, cx));
+    match res {
+        Ok(outcome) => format!(
+            "AgentHandle -> {:?} `{}` ({} actions)",
+            outcome.matched_control.role,
+            outcome.matched_control.label,
+            outcome.emitted_actions.len()
+        ),
+        Err(err) => format!("AgentHandle error: {err}"),
+    }
+}
+
+/// Slim 1-click hot-swappable Design System switcher bar shared across `demo` and `gtm_brain`.
+pub fn render_design_system_bar<V: 'static>(
+    active_ds: DesignSystemId,
+    t: &Theme,
+    on_select: impl Fn(&mut V, DesignSystemId, &mut Context<V>) + Copy + 'static,
+    cx: &mut Context<V>,
+) -> AnyElement {
+    let mut pills = div().flex().flex_row().items_center().gap(px(5.0));
+
+    for &ds in DesignSystemId::SHOWCASE {
+        let preview = Theme::preset(ds);
+        let is_active = ds == active_ds;
+        pills = pills.child(
+            div()
+                .id(SharedString::from(format!("ds-pill-{}", ds.slug())))
+                .cursor_pointer()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(6.0))
+                .px(px(9.0))
+                .py(px(3.0))
+                .rounded(px(t.radius_sm))
+                .border_1()
+                .text_size(px(11.5))
+                .font_weight(FontWeight::MEDIUM)
+                .when(is_active, |s| {
+                    s.bg(t.accent_soft)
+                        .border_color(t.accent)
+                        .text_color(t.accent)
+                })
+                .when(!is_active, |s| {
+                    s.bg(t.bg_canvas)
+                        .border_color(t.border)
+                        .text_color(t.text_secondary)
+                        .hover(|h| h.bg(t.bg_hover).text_color(t.text_primary))
+                })
+                .on_click(cx.listener(move |app, _ev, _window, cx| {
+                    on_select(app, ds, cx);
+                }))
+                .child(
+                    div()
+                        .w(px(9.0))
+                        .h(px(9.0))
+                        .rounded(px(999.0))
+                        .bg(preview.accent)
+                        .border_1()
+                        .border_color(preview.bg_canvas),
+                )
+                .child(ds.label()),
+        );
+    }
+
+    div()
+        .flex()
+        .flex_row()
+        .w_full()
+        .h(px(36.0))
+        .px(px(16.0))
+        .items_center()
+        .justify_between()
+        .gap(px(12.0))
+        .bg(t.bg_subtle)
+        .border_b_1()
+        .border_color(t.border)
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(10.0))
+                .child(
+                    div()
+                        .font_family(t.font_mono)
+                        .text_size(px(10.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(t.text_muted)
+                        .child("DESIGN SYSTEM"),
+                )
+                .child(pills),
+        )
+        .child(
+            div()
+                .font_family(t.font_mono)
+                .text_size(px(10.5))
+                .text_color(t.text_muted)
+                .child(format!(
+                    "Active: {} · radius {}px · 0ms hot-swap",
+                    t.name, t.radius_md as i32
+                )),
+        )
+        .into_any_element()
+}
+
 /// Configuration for the shared Perf HUD & Streaming Inspector drawer.
 pub struct InspectorConfig<'a> {
     pub title: &'a str,
@@ -172,21 +331,26 @@ pub struct InspectorConfig<'a> {
     pub state_heading: &'a str,
     pub show_action_log: bool,
     pub footer_note: Option<&'a str>,
+    pub agent_note: Option<&'a str>,
     pub width_px: f32,
     pub max_lines: usize,
     pub max_line_chars: usize,
 }
 
-/// Shared scrollable Perf HUD + Streaming Inspector drawer.
+/// Shared scrollable Perf HUD + Streaming Inspector drawer with live `AgentHandle` controls.
+pub type AgentStepHandler = Box<dyn Fn(&ClickEvent, &mut Window, &mut App) + 'static>;
+
 pub fn render_streaming_inspector(
     renderer: &OpenUIRenderer,
     t: &Theme,
     cfg: InspectorConfig<'_>,
-) -> impl IntoElement {
+    on_agent_step: Option<AgentStepHandler>,
+) -> AnyElement {
     let eval = renderer.eval_result();
     let source = renderer.source();
     let state = renderer.state();
     let actions = renderer.action_log();
+    let snapshot = renderer.agent_snapshot();
     let parse_us = renderer.parse_time_us();
     let eval_us = renderer.eval_time_us();
     let tps = renderer.throughput_chunks_per_sec();
@@ -201,7 +365,7 @@ pub fn render_streaming_inspector(
             .min_w_0()
             .p(px(9.0))
             .gap(px(2.0))
-            .rounded(px(7.0))
+            .rounded(px(t.radius_sm))
             .bg(t.bg_canvas)
             .border_1()
             .border_color(t.border)
@@ -232,7 +396,7 @@ pub fn render_streaming_inspector(
         .w_full()
         .p(px(9.0))
         .gap(px(2.0))
-        .rounded(px(8.0))
+        .rounded(px(t.radius_md))
         .bg(t.bg_code)
         .border_1()
         .border_color(t.border)
@@ -277,7 +441,7 @@ pub fn render_streaming_inspector(
         .flex()
         .flex_col()
         .w_full()
-        .rounded(px(8.0))
+        .rounded(px(t.radius_md))
         .bg(t.bg_canvas)
         .border_1()
         .border_color(t.border)
@@ -302,10 +466,10 @@ pub fn render_streaming_inspector(
                     .items_center()
                     .justify_between()
                     .px(px(10.0))
-                    .py(px(6.0))
+                    .py(px(5.0))
                     .when(idx > 0, |s| s.border_t_1().border_color(t.border))
                     .font_family(t.font_mono)
-                    .text_size(px(11.5))
+                    .text_size(px(11.0))
                     .child(div().text_color(t.accent).child(format!("${k}")))
                     .child(
                         div()
@@ -316,6 +480,103 @@ pub fn render_streaming_inspector(
         }
     }
 
+    // AgentHandle Semantic Controls Box
+    let mut agent_chips = div().flex().flex_row().flex_wrap().gap(px(4.0));
+    for ctrl in snapshot.controls.iter().take(5) {
+        let role_tag = format!("{:?}", ctrl.role).to_lowercase();
+        let short_label: String = if ctrl.label.chars().count() > 18 {
+            let s: String = ctrl.label.chars().take(17).collect();
+            format!("{s}…")
+        } else {
+            ctrl.label.clone()
+        };
+        agent_chips = agent_chips.child(
+            div()
+                .px(px(6.0))
+                .py(px(2.0))
+                .rounded(px(4.0))
+                .bg(t.bg_subtle)
+                .border_1()
+                .border_color(t.border)
+                .font_family(t.font_mono)
+                .text_size(px(10.0))
+                .text_color(t.text_secondary)
+                .child(format!("{role_tag}: {short_label}")),
+        );
+    }
+
+    let mut agent_header = div()
+        .flex()
+        .flex_row()
+        .w_full()
+        .items_center()
+        .justify_between()
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(6.0))
+                .child(
+                    div()
+                        .text_size(px(11.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(t.text_secondary)
+                        .child("Agent Controls (AgentHandle)"),
+                )
+                .child(
+                    div()
+                        .px(px(6.0))
+                        .py(px(1.0))
+                        .rounded(px(999.0))
+                        .bg(t.accent_soft)
+                        .font_family(t.font_mono)
+                        .text_size(px(10.0))
+                        .text_color(t.accent)
+                        .child(format!("{}", snapshot.controls.len())),
+                ),
+        );
+
+    if let Some(handler) = on_agent_step {
+        agent_header = agent_header.child(
+            div()
+                .id("agent-auto-step-btn")
+                .cursor_pointer()
+                .px(px(8.0))
+                .py(px(3.0))
+                .rounded(px(t.radius_sm))
+                .bg(t.accent)
+                .hover(|s| s.bg(t.accent_hover))
+                .text_size(px(10.5))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(t.text_on_accent)
+                .on_click(move |ev, window, cx| handler(ev, window, cx))
+                .child("Agent Auto-Step"),
+        );
+    }
+
+    let mut agent_box = div()
+        .flex()
+        .flex_col()
+        .w_full()
+        .gap(px(6.0))
+        .p(px(9.0))
+        .rounded(px(t.radius_md))
+        .bg(t.bg_canvas)
+        .border_1()
+        .border_color(t.border)
+        .child(agent_chips);
+
+    if let Some(note) = cfg.agent_note {
+        agent_box = agent_box.child(
+            div()
+                .font_family(t.font_mono)
+                .text_size(px(10.5))
+                .text_color(t.success)
+                .child(note.to_string()),
+        );
+    }
+
     let mut drawer = div()
         .id("inspector-drawer")
         .w(px(cfg.width_px))
@@ -323,8 +584,8 @@ pub fn render_streaming_inspector(
         .overflow_y_scroll()
         .flex()
         .flex_col()
-        .gap(px(12.0))
-        .p(px(14.0))
+        .gap(px(11.0))
+        .p(px(13.0))
         .bg(t.bg_surface)
         .border_l_1()
         .border_color(t.border)
@@ -336,7 +597,7 @@ pub fn render_streaming_inspector(
                 .justify_between()
                 .child(
                     div()
-                        .text_size(px(13.5))
+                        .text_size(px(13.0))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(t.text_primary)
                         .child(cfg.title.to_string()),
@@ -351,7 +612,7 @@ pub fn render_streaming_inspector(
                         } else {
                             t.success_soft
                         })
-                        .text_size(px(11.0))
+                        .text_size(px(10.5))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(if is_streaming { t.accent } else { t.success })
                         .child(if is_streaming {
@@ -384,7 +645,15 @@ pub fn render_streaming_inspector(
             div()
                 .flex()
                 .flex_col()
-                .gap(px(6.0))
+                .gap(px(5.0))
+                .child(agent_header)
+                .child(agent_box),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(5.0))
                 .child(
                     div()
                         .text_size(px(11.5))
@@ -398,7 +667,7 @@ pub fn render_streaming_inspector(
             div()
                 .flex()
                 .flex_col()
-                .gap(px(6.0))
+                .gap(px(5.0))
                 .child(
                     div()
                         .text_size(px(11.5))
@@ -414,7 +683,7 @@ pub fn render_streaming_inspector(
             .flex()
             .flex_col()
             .w_full()
-            .rounded(px(8.0))
+            .rounded(px(t.radius_md))
             .bg(t.bg_canvas)
             .border_1()
             .border_color(t.border)
@@ -424,15 +693,13 @@ pub fn render_streaming_inspector(
             action_box = action_box.child(
                 div()
                     .px(px(10.0))
-                    .py(px(8.0))
-                    .text_size(px(11.5))
+                    .py(px(7.0))
+                    .text_size(px(11.0))
                     .text_color(t.text_muted)
-                    .child(
-                        "Click any Button, Switch, Checkbox, or Tab to inspect live @Action events",
-                    ),
+                    .child("Click any control or Agent Auto-Step to inspect live @Action events"),
             );
         } else {
-            for (idx, ev) in actions.iter().rev().take(6).enumerate() {
+            for (idx, ev) in actions.iter().rev().take(5).enumerate() {
                 action_box = action_box.child(
                     div()
                         .flex()
@@ -440,7 +707,7 @@ pub fn render_streaming_inspector(
                         .w_full()
                         .gap(px(2.0))
                         .px(px(10.0))
-                        .py(px(7.0))
+                        .py(px(6.0))
                         .when(idx > 0, |s| s.border_t_1().border_color(t.border))
                         .child(
                             div()
@@ -450,7 +717,7 @@ pub fn render_streaming_inspector(
                                 .justify_between()
                                 .child(
                                     div()
-                                        .text_size(px(11.0))
+                                        .text_size(px(10.5))
                                         .font_family(t.font_mono)
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .text_color(t.success)
@@ -458,14 +725,14 @@ pub fn render_streaming_inspector(
                                 )
                                 .child(
                                     div()
-                                        .text_size(px(10.5))
+                                        .text_size(px(10.0))
                                         .text_color(t.text_muted)
                                         .child(ev.form_name.clone().unwrap_or_default()),
                                 ),
                         )
                         .child(
                             div()
-                                .text_size(px(11.5))
+                                .text_size(px(11.0))
                                 .text_color(t.text_secondary)
                                 .child(ev.message.clone()),
                         ),
@@ -477,7 +744,7 @@ pub fn render_streaming_inspector(
             div()
                 .flex()
                 .flex_col()
-                .gap(px(6.0))
+                .gap(px(5.0))
                 .child(
                     div()
                         .text_size(px(11.5))
@@ -492,18 +759,18 @@ pub fn render_streaming_inspector(
     if let Some(note) = cfg.footer_note {
         drawer = drawer.child(
             div()
-                .p(px(10.0))
-                .rounded(px(8.0))
+                .p(px(9.0))
+                .rounded(px(t.radius_md))
                 .bg(t.accent_soft)
                 .border_1()
                 .border_color(t.accent)
-                .text_size(px(11.5))
+                .text_size(px(11.0))
                 .text_color(t.text_primary)
                 .child(note.to_string()),
         );
     }
 
-    drawer
+    drawer.into_any_element()
 }
 
 /// Launch a single-window GPUI example application.

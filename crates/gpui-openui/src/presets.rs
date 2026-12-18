@@ -33,6 +33,12 @@ pub const DEMO_PRESETS: &[DemoPreset] = &[
         subtitle: "Form, Input, Select, Switch, live pricing math & composite Action",
         source: PRESET_FORM,
     },
+    DemoPreset {
+        id: "extras",
+        title: "Native Extras",
+        subtitle: "GPU-native #[derive(OpenUIComponent)] Heatmap, vector Gauge, DiffBlock & Timeline",
+        source: PRESET_EXTRAS,
+    },
 ];
 
 pub const PRESET_DASHBOARD: &str = r#"root = Stack([headerCard, kpiRow, chartsRow, tableCard], "col", "m")
@@ -155,4 +161,26 @@ formActions = Buttons([submitBtn, resetBtn], "row")
 submitBtn = Button("Provision Quota", Action([@Set($submitted, true), @ToAssistant("Provision " + $plan + " quota for " + $org, {org: $org, email: $email, plan: $plan, ha: $ha, monthlyUsd: monthlyTotal})]), "primary")
 resetBtn = Button("Reset Defaults", @Reset($org, $email, $plan, $ha, $submitted), "secondary")
 summaryCard = Card([CardHeader("Live Monthly Estimate", "Computed directly from $plan + $ha"), Row([Stat("Selected Plan", @Upper($plan), "Billed monthly", "neutral"), Stat("HA Failover", $ha ? "Enabled" : "Single-Region", $ha ? "+$80/mo" : "$0/mo", $ha ? "up" : "neutral"), Stat("Estimated Total", @Format(monthlyTotal, "currency") + "/mo", "No hidden egress fees", "up")], "m"), $submitted ? Callout("success", "Provisioning Request Queued", "Sent @ToAssistant event for " + $org + " (" + $plan + " · $" + monthlyTotal + "/mo).") : null], "subtle", "col", "m")
+"#;
+
+pub const PRESET_EXTRAS: &str = r#"root = Stack([heroCard, gaugeRow, heatmapCard, bottomRow], "col", "m")
+$palette = "thermal"
+$peakLoad = false
+$approved = false
+
+heroCard = Card([CardHeader("GPU-Native Derived Extras · Edge Fleet Telemetry", "All 4 widgets below are #[derive(OpenUIComponent)] + #[derive(OpenUIChoice)] rendered natively on the GPU", Badge($approved ? "Release Approved" : "Live Telemetry", $approved ? "success" : "accent")), Row([Buttons([Button("Thermal", @Set($palette, "thermal"), $palette == "thermal" ? "primary" : "secondary", null, "sm"), Button("Accent", @Set($palette, "accent"), $palette == "accent" ? "primary" : "secondary", null, "sm"), Button("Emerald", @Set($palette, "emerald"), $palette == "emerald" ? "primary" : "secondary", null, "sm"), Button("Approve Rollout", Action([@Set($approved, true), @ToAssistant("Approved edge rollout with palette=" + $palette + ", peakLoad=" + $peakLoad)]), "primary", null, "sm")], "row"), Switch("Simulate Peak Load", $peakLoad, "Drives vector Gauges & Heatmap live")], "m", "center", "between", true)], "card", "col", "s")
+
+gaugeRow = Row([gGpu, gTtft, gCache], "m")
+gGpu = Gauge("H100 Fleet Saturation", $peakLoad ? 91 : 64, 0, 100, "%", $peakLoad ? "Peak burst active" : "Nominal headroom", "auto")
+gTtft = Gauge("P95 Time-to-First-Token", $peakLoad ? 78 : 34, 0, 120, "ms", "SLO budget 100ms", "auto")
+gCache = Gauge("KV Prefix Cache Hit Rate", $peakLoad ? 82 : 94, 0, 100, "%", "Shared prompt radix", "success")
+
+baseLat = [[18, 22, 31, 46, 38, 24], [21, 25, 36, 52, 41, 27], [16, 19, 28, 39, 33, 21], [29, 34, 48, 68, 57, 36]]
+peakLat = [[36, 44, 62, 89, 76, 48], [41, 49, 71, 96, 82, 54], [32, 38, 55, 78, 66, 42], [54, 66, 88, 114, 98, 68]]
+heatmapCard = Card([Heatmap("Regional P99 Inference Latency Matrix", ["us-west-2", "us-east-1", "eu-central-1", "ap-northeast"], ["00:00", "04:00", "08:00", "12:00", "16:00", "20:00"], $peakLoad ? peakLat : baseLat, $palette, "ms")], "card", "col", "s")
+
+bottomRow = Row([diffCard, timelineCard], "m")
+diffCard = Card([CardHeader("Live Config Patch Review", "Syntax-colored GPU DiffBlock"), DiffBlock("crates/gpui-openui/src/theme/shadcn.rs", "@@ -142,6 +142,9 @@ pub fn parse_shadcn_css(css: &str, dark: bool)\n-    let accent = parse_hex(raw)?;\n+    let accent = parse_css_color(raw)?;\n+    let radius = parse_radius_px(tokens.get(\"--radius\"));\n     Ok(Theme::from_tokens(accent, radius))", "rust")], "card", "col", "s")
+
+timelineCard = Card([CardHeader("Release Pipeline Rail", "Vertical status Timeline with connecting rail"), Timeline([{title: "Parse & Conformance Gate", time: "14:02 UTC", description: "71/71 official OpenUI 1.0 fixtures + 10 security tests green", status: "done", badge: "PASS"}, {title: "Lavapipe GPU Render Sweep", time: "14:05 UTC", description: "82/82 standard components + 4 derived extras verified", status: "done", badge: "82/82"}, {title: "Canary Edge Promotion", time: "14:08 UTC", description: $approved ? "Promoted to 100% traffic via AgentHandle approval" : "Awaiting operator or AgentHandle rollout approval", status: $approved ? "done" : "active", badge: $approved ? "LIVE" : "HOLD"}, {title: "Post-Deploy Telemetry Check", time: "14:15 UTC", description: "Verify P95 TTFT < 50ms across all 4 GPU regions", status: "pending"}], "compact")], "card", "col", "s")
 "#;

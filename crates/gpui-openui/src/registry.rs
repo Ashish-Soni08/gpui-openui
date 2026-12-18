@@ -291,6 +291,18 @@ impl ComponentRegistry {
         reg
     }
 
+    /// Create a registry containing strictly the 82 standard OpenUI components (and standard aliases),
+    /// without optional GPU extras.
+    pub fn with_standard_components() -> Self {
+        Self::with_builtins()
+    }
+
+    /// Register the 4 optional GPU-native derived extra components (`Heatmap`, `Gauge`,
+    /// `DiffBlock`, `Timeline`) into this registry.
+    pub fn register_extras(&mut self) {
+        crate::extras::register_extra_components(self);
+    }
+
     pub fn root_component(&self) -> &str {
         &self.root_component
     }

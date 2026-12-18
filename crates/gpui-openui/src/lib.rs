@@ -15,11 +15,15 @@
 //! - **Hardened SSE Client + Zero-Key Demo Streamer:** HTTPS-enforced SSE streaming with timeouts,
 //!   bounded line reads, and redacted secrets.
 
+extern crate self as gpui_openui;
+
+pub mod agent;
 pub mod ast;
 pub mod cards;
 pub mod charts;
 pub mod components;
 pub mod derive;
+pub mod extras;
 pub mod forms;
 pub mod functions;
 pub mod lexer;
@@ -33,12 +37,20 @@ pub mod theme;
 pub mod validation;
 pub mod value;
 
+pub use agent::{
+    AgentActionOutcome, AgentError, AgentSnapshot, ControlAction, ControlRole, ControlSnapshot,
+    OpenUIRuntime,
+};
 pub use ast::{
     BinaryOp, ErrorCode, Expr, ParseError, ParseMeta, ParseResult, Program, Statement,
     StatementKind, UnaryOp,
 };
 pub use components::STANDARD_OPENUI_COMPONENTS;
 pub use derive::{OpenUIChoice, OpenUIComponentProps, OpenUIFromValue};
+pub use extras::{
+    DiffBlockProps, GaugeProps, GaugeTone, HeatmapPalette, HeatmapProps, TimelineDensity,
+    TimelineProps, register_extra_components,
+};
 pub use functions::{FunctionDef, FunctionRegistry};
 pub use gpui;
 pub use gpui_openui_macros::{OpenUIChoice, OpenUIComponent};
@@ -59,6 +71,9 @@ pub use stream::{
     LlmProvider, MAX_SSE_LINE_BYTES, SseClientConfig, StreamEvent, StreamSpeed, parse_sse_delta,
     split_into_llm_tokens, stream_chat_completion, stream_demo_program,
 };
-pub use theme::{Theme, ThemeMode};
+pub use theme::{
+    BLOOMBERG_TERMINAL_NAME, CATPPUCCIN_MOCHA_ZED_JSON, DesignSystemId, SHADCN_PAPER_CSS,
+    SHADCN_ZINC_CSS, TOKYO_NIGHT_ZED_JSON, Theme, ThemeMode, ThemeParseError,
+};
 pub use validation::{LibrarySchema, serialize_to_openui, validate_field};
 pub use value::{ActionEvent, ActionPlan, ActionStep, ElementNode, StateBinding, Value};
