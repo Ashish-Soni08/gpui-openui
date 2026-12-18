@@ -378,7 +378,9 @@ pub fn tokenize(input: &str) -> LexOutput {
                     i = exp_pos;
                 }
             }
-            if let Ok(n) = input[start..i].parse::<f64>() {
+            if let Ok(n) = input[start..i].parse::<f64>()
+                && n.is_finite()
+            {
                 tokens.push(Token {
                     kind: TokenKind::Number(n),
                     line,

@@ -285,6 +285,146 @@ fn numeric_derive_decoders_reject_non_finite_and_fractional_values() {
 }
 
 #[test]
+fn hex_color_parser_rejects_multibyte_utf8_without_panicking() {
+    use gpui_openui::Theme;
+
+    assert!(Theme::from_shadcn_css(":root { --background: #éa; }", false).is_err());
+    assert!(Theme::from_shadcn_css(":root { --primary: #🦀; }", false).is_err());
+    assert!(Theme::from_zed_theme_json(r##"{"style":{"background":"#🦀ab"}}"##, None).is_err());
+    assert!(Theme::from_zed_theme_json(r##"{"style":{"background":"#🦀🦀"}}"##, None).is_err());
+}
+
+#[test]
+fn sse_endpoint_rejects_rfc3986_userinfo_spoofing_and_accepts_ipv6_loopback() {
+    let mut cfg = SseClientConfig {
+        provider: LlmProvider::OpenAI,
+        endpoint: "http://localhost:80@evil.com/v1".into(),
+        api_key: "sk-secret".into(),
+        model: "gpt-4.1".into(),
+        allow_insecure_http: false,
+    };
+    assert!(cfg.validate_endpoint().is_err());
+
+    cfg.endpoint = "http://127.0.0.1:80@evil.com/v1".into();
+    assert!(cfg.validate_endpoint().is_err());
+
+    cfg.endpoint = "http://[::1]:80@evil.com/v1".into();
+    assert!(cfg.validate_endpoint().is_err());
+
+    cfg.endpoint = "https://user:pass@api.openai.com/v1".into();
+    assert!(cfg.validate_endpoint().is_err());
+
+    cfg.endpoint = "http://localhost:11434/v1".into();
+    assert!(cfg.validate_endpoint().is_ok());
+
+    cfg.endpoint = "http://[::1]/v1".into();
+    assert!(cfg.validate_endpoint().is_ok());
+
+    cfg.endpoint = "http://[::1]".into();
+    assert!(cfg.validate_endpoint().is_ok());
+}
+
+#[test]
+fn evaluator_blocks_exponential_string_and_action_doubling() {
+    let mut str_src = String::from("s0 = \"AAAAAAAAAAAAAAAA\"\n");
+    for i in 1..=28 {
+        str_src.push_str(&format!("s{i} = s{} + s{}\n", i - 1, i - 1));
+    }
+    str_src.push_str("root = TextContent(s28)\n");
+
+    let reg = ComponentRegistry::with_builtins();
+    let tools = ToolProvider::new();
+
+    let parsed = parse(&str_src);
+    let mut store = StateStore::new();
+    let eval = evaluate_program(&parsed.program, &reg, &mut store, &tools);
+    assert!(
+        eval.errors
+            .iter()
+            .any(|e| e.code == ErrorCode::RuntimeError),
+        "expected RuntimeError budget error on string doubling, got {:?}",
+        eval.errors
+    );
+
+    let mut concat_src = String::from("s0 = \"AAAAAAAAAAAAAAAA\"\n");
+    for i in 1..=28 {
+        concat_src.push_str(&format!("s{i} = @Concat(s{}, s{})\n", i - 1, i - 1));
+    }
+    concat_src.push_str("root = TextContent(s28)\n");
+    let parsed_c = parse(&concat_src);
+    let mut store_c = StateStore::new();
+    let eval_c = evaluate_program(&parsed_c.program, &reg, &mut store_c, &tools);
+    assert!(
+        eval_c
+            .errors
+            .iter()
+            .any(|e| e.code == ErrorCode::RuntimeError),
+        "expected RuntimeError budget error on @Concat doubling, got {:?}",
+        eval_c.errors
+    );
+
+    let mut act_src = String::from("a0 = @ToAssistant(\"x\")\n");
+    for i in 1..=24 {
+        act_src.push_str(&format!("a{i} = Action([a{}, a{}])\n", i - 1, i - 1));
+    }
+    act_src.push_str("root = Button(\"go\", a24)\n");
+    let parsed_a = parse(&act_src);
+    let mut store_a = StateStore::new();
+    let eval_a = evaluate_program(&parsed_a.program, &reg, &mut store_a, &tools);
+    assert!(
+        eval_a
+            .errors
+            .iter()
+            .any(|e| e.code == ErrorCode::RuntimeError),
+        "expected RuntimeError budget error on Action doubling, got {:?}",
+        eval_a.errors
+    );
+}
+
+#[test]
+fn parser_caps_iterative_binary_and_postfix_chains_without_stack_overflow() {
+    let member_src = format!("root = a{}", ".b".repeat(100_000));
+    let res_m = parse(&member_src);
+    assert!(
+        res_m
+            .meta
+            .errors
+            .iter()
+            .any(|e| e.message.contains("depth")),
+        "expected depth error on 100k member chain, got {:?}",
+        res_m.meta.errors
+    );
+    let _cloned = res_m.program.clone();
+    drop(_cloned);
+
+    let binary_src = format!("root = 1{}", " + 1".repeat(100_000));
+    let res_b = parse(&binary_src);
+    assert!(
+        res_b
+            .meta
+            .errors
+            .iter()
+            .any(|e| e.message.contains("depth")),
+        "expected depth error on 100k binary chain, got {:?}",
+        res_b.meta.errors
+    );
+    let _cloned_b = res_b.program.clone();
+    drop(_cloned_b);
+
+    let index_src = format!("root = a{}", "[0]".repeat(100_000));
+    let res_i = parse(&index_src);
+    assert!(
+        res_i
+            .meta
+            .errors
+            .iter()
+            .any(|e| e.message.contains("depth")),
+        "expected depth error on 100k index chain, got {:?}",
+        res_i.meta.errors
+    );
+}
+
+#[test]
 fn validate_field_enforces_email_numeric_and_required_rules() {
     assert!(validate_field(&json!(""), &json!({ "required": true })).is_some());
     assert!(validate_field(&json!("ok"), &json!({ "required": true })).is_none());

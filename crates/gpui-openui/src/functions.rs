@@ -216,8 +216,22 @@ fn call_extended_builtin(name: &str, args: &[Value]) -> Option<Result<Value, Str
                 .unwrap_or_else(|| ", ".into());
             match args.first() {
                 Some(Value::Array(items)) => {
-                    let parts: Vec<String> = items.iter().map(Value::to_display_string).collect();
-                    Value::String(parts.join(&sep))
+                    let mut out = String::new();
+                    for (idx, item) in items.iter().enumerate() {
+                        let piece = item.to_display_string();
+                        let extra = piece.len() + if idx > 0 { sep.len() } else { 0 };
+                        if out.len().saturating_add(extra) > crate::runtime::MAX_EVAL_STRING_BYTES {
+                            return Some(Err(format!(
+                                "String byte budget ({} bytes) exceeded in @Join",
+                                crate::runtime::MAX_EVAL_STRING_BYTES
+                            )));
+                        }
+                        if idx > 0 {
+                            out.push_str(&sep);
+                        }
+                        out.push_str(&piece);
+                    }
+                    Value::String(out)
                 }
                 Some(other) => Value::String(other.to_display_string()),
                 None => Value::String(String::new()),
@@ -243,7 +257,14 @@ fn call_extended_builtin(name: &str, args: &[Value]) -> Option<Result<Value, Str
         "Concat" => {
             let mut out = String::new();
             for a in args {
-                out.push_str(&a.to_display_string());
+                let piece = a.to_display_string();
+                if out.len().saturating_add(piece.len()) > crate::runtime::MAX_EVAL_STRING_BYTES {
+                    return Some(Err(format!(
+                        "String byte budget ({} bytes) exceeded in @Concat",
+                        crate::runtime::MAX_EVAL_STRING_BYTES
+                    )));
+                }
+                out.push_str(&piece);
             }
             Value::String(out)
         }

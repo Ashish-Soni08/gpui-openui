@@ -179,7 +179,7 @@ fn render_select(node: &ElementNode, _window: &mut Window, ctx: &RenderContext<'
                 .cursor_pointer()
                 .px(px(11.0))
                 .py(px(6.0))
-                .rounded(px(7.0))
+                .rounded(px(t.radius_sm))
                 .border_1()
                 .text_size(px(12.5))
                 .font_weight(FontWeight::MEDIUM)
@@ -461,7 +461,7 @@ fn render_option_cards(
                     .min_w(px(160.0))
                     .p(px(12.0))
                     .gap(px(4.0))
-                    .rounded(px(9.0))
+                    .rounded(px(t.radius_md))
                     .border_1()
                     .when(disabled, |s| {
                         s.opacity(0.45).bg(t.bg_subtle).border_color(t.border)
@@ -522,7 +522,7 @@ fn render_option_card_standalone(
     let t = ctx.theme;
     div()
         .p(px(12.0))
-        .rounded(px(8.0))
+        .rounded(px(t.radius_md))
         .bg(t.bg_surface)
         .border_1()
         .border_color(t.border)

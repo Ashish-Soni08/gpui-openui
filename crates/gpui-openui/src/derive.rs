@@ -134,7 +134,7 @@ impl OpenUIFromValue for ElementNode {
         json!({ "type": "object" })
     }
     fn from_openui_value(value: Option<&Value>) -> Result<Self, String> {
-        match value {
+        match value.map(Value::unwrap_binding) {
             Some(Value::Element(el)) => Ok(el.clone()),
             _ => Err("expected Element".into()),
         }
@@ -149,7 +149,7 @@ impl OpenUIFromValue for ActionPlan {
         json!({ "$ref": "#/$defs/ActionExpression" })
     }
     fn from_openui_value(value: Option<&Value>) -> Result<Self, String> {
-        match value {
+        match value.map(Value::unwrap_binding) {
             Some(Value::Action(plan)) => Ok(plan.clone()),
             _ => Err("expected Action".into()),
         }
@@ -167,7 +167,7 @@ impl<T: OpenUIFromValue> OpenUIFromValue for Option<T> {
         true
     }
     fn from_openui_value(value: Option<&Value>) -> Result<Self, String> {
-        match value {
+        match value.map(Value::unwrap_binding) {
             None | Some(Value::Null) => Ok(None),
             Some(v) => T::from_openui_value(Some(v)).map(Some),
         }
@@ -185,7 +185,7 @@ impl<T: OpenUIFromValue> OpenUIFromValue for Vec<T> {
         })
     }
     fn from_openui_value(value: Option<&Value>) -> Result<Self, String> {
-        match value {
+        match value.map(Value::unwrap_binding) {
             Some(Value::Array(items)) => items
                 .iter()
                 .map(|i| T::from_openui_value(Some(i)))

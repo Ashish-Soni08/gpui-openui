@@ -84,8 +84,11 @@ fn collect_unresolved(
         Expr::AtCall { name, args } if name == "Each" && args.len() >= 3 => {
             collect_unresolved(&args[0], program, loop_vars, out, seen, depth + 1);
             let inserted = if let Expr::String(var) = &args[1] {
-                loop_vars.insert(var.clone());
-                Some(var.clone())
+                if loop_vars.insert(var.clone()) {
+                    Some(var.clone())
+                } else {
+                    None
+                }
             } else {
                 None
             };

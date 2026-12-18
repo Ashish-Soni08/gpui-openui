@@ -22,7 +22,7 @@ pub(crate) fn render_single_stacked_bar_chart(
         .flex_row()
         .w_full()
         .h(px(18.0))
-        .rounded(px(6.0))
+        .rounded(px(t.radius_sm))
         .overflow_hidden()
         .bg(t.bg_subtle);
 

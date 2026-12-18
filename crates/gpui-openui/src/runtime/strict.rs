@@ -46,7 +46,6 @@ impl<'a> EvalCtx<'a> {
         }
 
         let mut props = IndexMap::new();
-        let raw_args = Vec::new();
         let mut dropped = false;
 
         for (idx, (prop_name, prop_schema, required)) in prop_entries.iter().enumerate() {
@@ -240,7 +239,6 @@ impl<'a> EvalCtx<'a> {
             component: name.to_string(),
             id: None,
             props,
-            raw_args,
             partial: false,
         })
     }

@@ -308,6 +308,9 @@ pub(crate) fn contrasting_text(bg: Rgba) -> Rgba {
 /// Parse `#rgb`, `#rgba`, `#rrggbb`, or `#rrggbbaa` hex color strings into `Rgba`.
 pub(crate) fn parse_hex_color(raw: &str) -> Option<Rgba> {
     let s = raw.trim().strip_prefix('#')?;
+    if !s.is_ascii() || !s.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
     let parse_byte = |h: &str| u8::from_str_radix(h, 16).ok();
     match s.len() {
         3 => {

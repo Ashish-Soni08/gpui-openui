@@ -229,7 +229,7 @@ actions = Buttons([Button("Confirm Layout", Action([@Set($confirmed, true), @ToA
 
 impl Render for DemoApp {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let t = self.theme();
+        let t = self.renderer.read(cx).theme().clone();
 
         let mut preset_tabs = div()
             .flex()

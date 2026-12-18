@@ -206,38 +206,85 @@ fn strip_css_comments(input: &str) -> String {
 }
 
 fn extract_css_blocks(css: &str) -> Vec<(String, String)> {
-    let mut blocks = Vec::new();
-    let mut selector = String::new();
-    let mut chars = css.chars().peekable();
-    while let Some(ch) = chars.next() {
-        if ch == '{' {
-            let mut depth = 1usize;
-            let mut body = String::new();
-            for inner in chars.by_ref() {
-                if inner == '{' {
-                    depth += 1;
-                    body.push(inner);
-                } else if inner == '}' {
-                    depth -= 1;
-                    if depth == 0 {
-                        break;
+    fn extract_inner(css: &str, out: &mut Vec<(String, String)>, nesting: usize) {
+        if nesting > 16 {
+            return;
+        }
+        let mut selector = String::new();
+        let mut chars = css.chars().peekable();
+        let mut quote: Option<char> = None;
+        while let Some(ch) = chars.next() {
+            if let Some(q) = quote {
+                selector.push(ch);
+                if ch == '\\' {
+                    if let Some(escaped) = chars.next() {
+                        selector.push(escaped);
                     }
-                    body.push(inner);
-                } else {
-                    body.push(inner);
+                } else if ch == q {
+                    quote = None;
                 }
+                continue;
             }
-            let sel = selector.trim().to_string();
-            if !sel.is_empty() {
-                blocks.push((sel, body));
+            if ch == '\'' || ch == '"' {
+                quote = Some(ch);
+                selector.push(ch);
+                continue;
             }
-            selector.clear();
-        } else if ch == '}' {
-            selector.clear();
-        } else {
-            selector.push(ch);
+            if ch == ';' && selector.trim_start().starts_with('@') {
+                // Top-level statement at-rule like `@import ...;` or `@layer base, utilities;`
+                selector.clear();
+                continue;
+            }
+            if ch == '{' {
+                let mut depth = 1usize;
+                let mut body = String::new();
+                let mut inner_quote: Option<char> = None;
+                while let Some(inner) = chars.next() {
+                    if let Some(q) = inner_quote {
+                        body.push(inner);
+                        if inner == '\\' {
+                            if let Some(escaped) = chars.next() {
+                                body.push(escaped);
+                            }
+                        } else if inner == q {
+                            inner_quote = None;
+                        }
+                        continue;
+                    }
+                    if inner == '\'' || inner == '"' {
+                        inner_quote = Some(inner);
+                        body.push(inner);
+                    } else if inner == '{' {
+                        depth += 1;
+                        body.push(inner);
+                    } else if inner == '}' {
+                        depth -= 1;
+                        if depth == 0 {
+                            break;
+                        }
+                        body.push(inner);
+                    } else {
+                        body.push(inner);
+                    }
+                }
+                let sel = selector.trim().to_string();
+                if !sel.is_empty() {
+                    if sel.starts_with('@') && body.contains('{') {
+                        extract_inner(&body, out, nesting + 1);
+                    } else {
+                        out.push((sel, body));
+                    }
+                }
+                selector.clear();
+            } else if ch == '}' {
+                selector.clear();
+            } else {
+                selector.push(ch);
+            }
         }
     }
+    let mut blocks = Vec::new();
+    extract_inner(css, &mut blocks, 0);
     blocks
 }
 
@@ -340,23 +387,16 @@ fn parse_alpha(raw: Option<&str>) -> Option<f32> {
 
 fn parse_angle_degrees(raw: &str) -> Option<f32> {
     let s = raw.trim();
-    if let Some(n) = s.strip_suffix("deg") {
-        n.trim().parse::<f32>().ok().filter(|v| v.is_finite())
+    let deg = if let Some(n) = s.strip_suffix("deg") {
+        n.trim().parse::<f32>().ok()?
     } else if let Some(n) = s.strip_suffix("turn") {
-        n.trim()
-            .parse::<f32>()
-            .ok()
-            .filter(|v| v.is_finite())
-            .map(|v| v * 360.0)
+        n.trim().parse::<f32>().ok()? * 360.0
     } else if let Some(n) = s.strip_suffix("rad") {
-        n.trim()
-            .parse::<f32>()
-            .ok()
-            .filter(|v| v.is_finite())
-            .map(f32::to_degrees)
+        n.trim().parse::<f32>().ok()?.to_degrees()
     } else {
-        s.parse::<f32>().ok().filter(|v| v.is_finite())
-    }
+        s.parse::<f32>().ok()?
+    };
+    deg.is_finite().then_some(deg)
 }
 
 fn parse_percent_01(raw: &str) -> Option<f32> {
@@ -475,6 +515,9 @@ fn parse_oklch(inner: &str) -> Option<Rgba> {
     let r_lin = 4.076_741_662_1 * l3 - 3.307_711_591_3 * m3 + 0.230_969_929_2 * s3;
     let g_lin = -1.268_438_004_6 * l3 + 2.609_757_401_1 * m3 - 0.341_319_396_5 * s3;
     let b_lin = -0.004_196_086_3 * l3 - 0.703_418_614_7 * m3 + 1.707_614_701_0 * s3;
+    if !r_lin.is_finite() || !g_lin.is_finite() || !b_lin.is_finite() {
+        return None;
+    }
 
     Some(Rgba {
         r: linear_to_srgb(r_lin) as f32,
@@ -485,6 +528,9 @@ fn parse_oklch(inner: &str) -> Option<Rgba> {
 }
 
 fn linear_to_srgb(x: f64) -> f64 {
+    if !x.is_finite() {
+        return 0.0;
+    }
     let clamped = x.clamp(0.0, 1.0);
     if clamped <= 0.003_130_8 {
         12.92 * clamped

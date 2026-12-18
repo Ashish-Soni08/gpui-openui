@@ -114,3 +114,32 @@ fn all_builtin_design_systems_load_with_distinct_tokens() {
     assert!(Theme::from_shadcn_css(SHADCN_ZINC_CSS, false).is_ok());
     assert!(Theme::from_shadcn_css(SHADCN_PAPER_CSS, false).is_ok());
 }
+
+#[test]
+fn shadcn_css_supports_tailwind_v4_layer_base_and_rejects_nan_colors() {
+    let tw4 = r#"
+@import "tailwindcss";
+@layer base {
+  :root {
+    --background: #ffffff;
+    --foreground: #09090b;
+    --primary: oklch(0.55 0.19 255);
+    --radius: 0.5rem;
+  }
+  .dark {
+    --background: #09090b;
+    --foreground: #fafafa;
+    --primary: oklch(0.72 0.17 255);
+  }
+}
+"#;
+    let light = Theme::from_shadcn_css(tw4, false).expect("Tailwind v4 @layer base light");
+    let dark = Theme::from_shadcn_css(tw4, true).expect("Tailwind v4 @layer base dark");
+    assert_eq!(light.mode, ThemeMode::Light);
+    assert_eq!(dark.mode, ThemeMode::Dark);
+    assert!((light.radius_md - 8.0).abs() < 0.1);
+
+    // Extreme finite inputs must NEVER produce NaN channels
+    assert!(Theme::from_shadcn_css(":root { --primary: oklch(0.5 1e200 45); }", false).is_err());
+    assert!(Theme::from_shadcn_css(":root { --primary: hsl(1e38turn 50% 50%); }", false).is_err());
+}

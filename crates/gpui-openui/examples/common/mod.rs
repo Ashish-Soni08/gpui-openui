@@ -61,8 +61,14 @@ impl ExampleCliArgs {
                     }
                     "--theme" if i + 1 < args.len() => {
                         i += 1;
-                        if !explicit_ds {
-                            cfg.design_system = if args[i].eq_ignore_ascii_case("light") {
+                        let want_light = args[i].eq_ignore_ascii_case("light");
+                        if !explicit_ds
+                            || matches!(
+                                cfg.design_system,
+                                DesignSystemId::ShadcnZincDark | DesignSystemId::ShadcnZincLight
+                            )
+                        {
+                            cfg.design_system = if want_light {
                                 DesignSystemId::ShadcnZincLight
                             } else {
                                 DesignSystemId::ShadcnZincDark
@@ -139,8 +145,14 @@ impl StreamController {
                 }
                 StreamEvent::Error(err) => {
                     renderer.update(cx, |r, cx| r.finish_stream(cx));
+                    cx.spawn(async move |this, cx| {
+                        let _ = this.update(cx, |app, cx| {
+                            on_error(app, err);
+                            cx.notify();
+                        });
+                    })
+                    .detach();
                     cx.notify();
-                    let _ = err;
                     return;
                 }
             }

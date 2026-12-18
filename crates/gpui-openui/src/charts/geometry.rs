@@ -2,6 +2,29 @@ use std::f32::consts::TAU;
 
 use gpui::{Hsla, PathBuilder, Window, point, px};
 
+/// Normalize `val` into `[0.0, 1.0]` across `[min, max]` without overflowing `max - min` or producing `NaN`.
+pub(crate) fn normalize_unit(val: f64, min: f64, max: f64) -> f64 {
+    if !val.is_finite() || !min.is_finite() || !max.is_finite() || max <= min {
+        return 0.0;
+    }
+    let span = max - min;
+    let norm = if span.is_finite() && span > 0.0 {
+        (val - min) / span
+    } else {
+        let half_span = (max * 0.5) - (min * 0.5);
+        if half_span.is_finite() && half_span > 0.0 {
+            ((val * 0.5) - (min * 0.5)) / half_span
+        } else {
+            0.0
+        }
+    };
+    if norm.is_finite() {
+        norm.clamp(0.0, 1.0)
+    } else {
+        0.0
+    }
+}
+
 pub(crate) fn paint_circle(window: &mut Window, cx: f32, cy: f32, r: f32, color: Hsla) {
     if !cx.is_finite() || !cy.is_finite() || !r.is_finite() || r <= 0.0 {
         return;

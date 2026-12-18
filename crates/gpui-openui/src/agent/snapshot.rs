@@ -42,8 +42,24 @@ fn walk_node(
         return;
     }
 
+    // Respect visibility gating for Modal and Callout so hidden controls are not exposed.
+    if node.component == "Modal" {
+        let is_open = node
+            .prop_binding("open")
+            .and_then(|k| store.get(k).and_then(Value::as_bool))
+            .or_else(|| node.prop_bool("open"))
+            .unwrap_or(true);
+        if !is_open {
+            return;
+        }
+    }
+    if node.component == "Callout" && node.prop_bool("visible") == Some(false) {
+        return;
+    }
+
     let id = node.id.clone().unwrap_or_else(|| path.to_string());
     let mut child_form_name: Option<String> = form_name.map(str::to_string);
+    let mut active_panel_value: Option<String> = None;
 
     match node.component.as_str() {
         "Form" => {
@@ -314,7 +330,7 @@ fn walk_node(
             let is_scalar = matches!(raw_state.map(Value::unwrap_binding), Some(Value::Number(_)));
             let cur = raw_state
                 .map(|v| v.unwrap_binding().clone())
-                .unwrap_or_else(|| Value::Number((min + max) / 2.0));
+                .unwrap_or_else(|| Value::Number(min * 0.5 + max * 0.5));
             out.push(IndexedControl {
                 snapshot: ControlSnapshot {
                     id,
@@ -421,6 +437,7 @@ fn walk_node(
                 .or_else(|| node.prop_str("active"))
                 .or_else(|| pairs.first().map(|(v, _)| v.clone()))
                 .unwrap_or_default();
+            active_panel_value = Some(cur.clone());
             out.push(IndexedControl {
                 snapshot: ControlSnapshot {
                     id: id.clone(),
@@ -461,6 +478,7 @@ fn walk_node(
                 .and_then(Value::as_opt_string)
                 .or_else(|| pairs.first().map(|(v, _)| v.clone()))
                 .unwrap_or_default();
+            active_panel_value = Some(cur.clone());
             out.push(IndexedControl {
                 snapshot: ControlSnapshot {
                     id,
@@ -485,6 +503,30 @@ fn walk_node(
             });
         }
         _ => {}
+    }
+
+    // For Tabs and Accordion, only walk the active/expanded item's content.
+    if (node.component == "Tabs" || node.component == "Accordion")
+        && let Some(active_val) = active_panel_value
+    {
+        if let Some(items) = node.prop_array("items") {
+            for (idx, item) in items.iter().enumerate() {
+                if let Value::Element(el) = item {
+                    let item_val = el.prop_str("value").unwrap_or_else(|| idx.to_string());
+                    if !active_val.is_empty() && item_val == active_val {
+                        walk_node(
+                            el,
+                            &format!("{path}.items[{idx}]"),
+                            child_form_name.as_deref(),
+                            store,
+                            out,
+                            depth + 1,
+                        );
+                    }
+                }
+            }
+        }
+        return;
     }
 
     // Recurse into all child `ElementNode`s across props.
@@ -520,6 +562,11 @@ fn walk_value(
                     out,
                     depth,
                 );
+            }
+        }
+        Value::Object(map) => {
+            for (k, v) in map {
+                walk_value(v, &format!("{path}.{k}"), form_name, store, out, depth);
             }
         }
         Value::StateBinding(b) => walk_value(&b.value, path, form_name, store, out, depth),

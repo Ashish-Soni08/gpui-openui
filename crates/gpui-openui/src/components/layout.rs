@@ -234,7 +234,7 @@ fn render_tabs(node: &ElementNode, window: &mut Window, ctx: &RenderContext<'_>)
         .gap(px(4.0))
         .p(px(4.0))
         .bg(t.bg_subtle)
-        .rounded(px(8.0))
+        .rounded(px(t.radius_md))
         .border_1()
         .border_color(t.border);
 
@@ -258,7 +258,7 @@ fn render_tabs(node: &ElementNode, window: &mut Window, ctx: &RenderContext<'_>)
                 .cursor_pointer()
                 .px(px(12.0))
                 .py(px(6.0))
-                .rounded(px(6.0))
+                .rounded(px(t.radius_sm))
                 .text_size(px(12.5))
                 .font_weight(FontWeight::MEDIUM)
                 .when(is_active, |s| {
@@ -329,7 +329,7 @@ fn render_accordion(
         .flex()
         .flex_col()
         .w_full()
-        .rounded(px(9.0))
+        .rounded(px(t.radius_md))
         .border_1()
         .border_color(t.border)
         .bg(t.bg_surface)
@@ -410,7 +410,7 @@ fn render_accordion_item_standalone(
         .w_full()
         .gap(px(6.0))
         .p(px(12.0))
-        .rounded(px(8.0))
+        .rounded(px(ctx.theme.radius_md))
         .bg(ctx.theme.bg_surface)
         .border_1()
         .border_color(ctx.theme.border)
@@ -530,7 +530,7 @@ fn render_carousel(node: &ElementNode, window: &mut Window, ctx: &RenderContext<
                 .flex_1()
                 .p(px(12.0))
                 .gap(px(8.0))
-                .rounded(px(9.0))
+                .rounded(px(t.radius_md))
                 .bg(t.bg_surface)
                 .border_1()
                 .border_color(t.border);
@@ -538,7 +538,6 @@ fn render_carousel(node: &ElementNode, window: &mut Window, ctx: &RenderContext<
                 component: "CarouselSlide".into(),
                 id: None,
                 props: indexmap::IndexMap::new(),
-                raw_args: Vec::new(),
                 partial: false,
             };
             let slide_ctx = ctx.child_context(slot, &slide_node);
@@ -645,7 +644,7 @@ fn render_modal(node: &ElementNode, window: &mut Window, ctx: &RenderContext<'_>
                 .cursor_pointer()
                 .px(px(8.0))
                 .py(px(3.0))
-                .rounded(px(6.0))
+                .rounded(px(t.radius_sm))
                 .bg(t.bg_subtle)
                 .text_size(px(12.0))
                 .text_color(t.text_secondary)
@@ -663,7 +662,7 @@ fn render_modal(node: &ElementNode, window: &mut Window, ctx: &RenderContext<'_>
         .w_full()
         .p(px(16.0))
         .gap(px(12.0))
-        .rounded(px(12.0))
+        .rounded(px(t.radius_lg))
         .bg(t.bg_elevated)
         .border_1()
         .border_color(t.border_strong)

@@ -161,7 +161,7 @@ fn render_icon_button(
         .cursor_pointer()
         .w(px(30.0))
         .h(px(30.0))
-        .rounded(px(7.0))
+        .rounded(px(t.radius_sm))
         .bg(t.bg_elevated)
         .border_1()
         .border_color(t.border_strong)

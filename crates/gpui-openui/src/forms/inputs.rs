@@ -102,15 +102,15 @@ fn render_input(node: &ElementNode, _window: &mut Window, ctx: &RenderContext<'_
     let form_name = ctx.form_name.clone();
     let next_sample = if input_type == "number" {
         let cur = current_val.trim().parse::<i64>().unwrap_or(10);
-        (cur + 5).to_string()
+        cur.saturating_add(5).to_string()
     } else if current_val.is_empty() && !placeholder.is_empty() {
         placeholder.clone()
     } else {
         current_val.clone()
     };
 
-    let has_error =
-        crate::forms::field_validation_error(node, &Value::String(current_val.clone())).is_some();
+    let val_err = crate::forms::field_validation_error(node, &Value::String(current_val.clone()));
+    let has_error = val_err.is_some();
 
     let el = div()
         .id(ctx.element_id("input", 0))
@@ -156,7 +156,7 @@ fn render_input(node: &ElementNode, _window: &mut Window, ctx: &RenderContext<'_
         )
         .into_any_element();
 
-    wrap_with_validation(el, node, &Value::String(current_val), ctx)
+    crate::forms::wrap_with_validation_error(el, val_err, ctx)
 }
 
 fn render_textarea(
@@ -197,8 +197,8 @@ fn render_textarea(
         current_val.clone()
     };
 
-    let has_error =
-        crate::forms::field_validation_error(node, &Value::String(current_val.clone())).is_some();
+    let val_err = crate::forms::field_validation_error(node, &Value::String(current_val.clone()));
+    let has_error = val_err.is_some();
 
     let el = div()
         .id(ctx.element_id("textarea", 0))
@@ -230,7 +230,7 @@ fn render_textarea(
         .child(display)
         .into_any_element();
 
-    wrap_with_validation(el, node, &Value::String(current_val), ctx)
+    crate::forms::wrap_with_validation_error(el, val_err, ctx)
 }
 
 fn render_date_picker(
@@ -271,6 +271,8 @@ fn render_date_picker(
 
     let on_field = ctx.callbacks.on_field_update.clone();
     let form_name = ctx.form_name.clone();
+    let val_err = crate::forms::field_validation_error(node, &Value::String(current.clone()));
+    let has_error = val_err.is_some();
 
     let el = div()
         .id(ctx.element_id("date", 0))
@@ -285,7 +287,7 @@ fn render_date_picker(
         .rounded(px(t.radius_sm))
         .bg(t.bg_canvas)
         .border_1()
-        .border_color(t.border_strong)
+        .border_color(if has_error { t.danger } else { t.border_strong })
         .hover(|s| s.border_color(t.accent))
         .on_click(move |_ev, _window, _cx| {
             let v = Value::String(next_val.clone());
@@ -320,7 +322,7 @@ fn render_date_picker(
         )
         .into_any_element();
 
-    wrap_with_validation(el, node, &Value::String(current), ctx)
+    crate::forms::wrap_with_validation_error(el, val_err, ctx)
 }
 
 fn render_slider(node: &ElementNode, _window: &mut Window, ctx: &RenderContext<'_>) -> AnyElement {
@@ -335,11 +337,15 @@ fn render_slider(node: &ElementNode, _window: &mut Window, ctx: &RenderContext<'
         .filter(|v| v.is_finite())
         .unwrap_or(min + 100.0);
     let max = if raw_max > min { raw_max } else { min + 1.0 };
-    let span = max - min;
+    let step_default = if (max - min).is_finite() {
+        (max - min) / 10.0
+    } else {
+        (max * 0.5 - min * 0.5) * 0.2
+    };
     let step = node
         .prop_f64("step")
         .filter(|v| v.is_finite() && *v > 0.0)
-        .unwrap_or(span / 10.0)
+        .unwrap_or(step_default)
         .max(1e-6);
     let label = node.prop_str("label").unwrap_or_else(|| name.clone());
     let binding_key = node
@@ -370,14 +376,14 @@ fn render_slider(node: &ElementNode, _window: &mut Window, ctx: &RenderContext<'
         .and_then(extract_num)
         .or_else(|| node.prop("value").and_then(extract_num))
         .or_else(|| node.prop("defaultValue").and_then(extract_num))
-        .unwrap_or((min + max) / 2.0);
+        .unwrap_or(min * 0.5 + max * 0.5);
     let current = if raw_current.is_finite() {
         raw_current.clamp(min, max)
     } else {
         min
     };
 
-    let frac = ((current - min) / span).clamp(0.0, 1.0) as f32;
+    let frac = crate::charts::geometry::normalize_unit(current, min, max) as f32;
     let dec_val = (current - step).clamp(min, max);
     let inc_val = (current + step).clamp(min, max);
 
@@ -441,7 +447,7 @@ fn render_slider(node: &ElementNode, _window: &mut Window, ctx: &RenderContext<'
                         .cursor_pointer()
                         .px(px(7.0))
                         .py(px(2.0))
-                        .rounded(px(5.0))
+                        .rounded(px(t.radius_sm))
                         .bg(t.bg_subtle)
                         .border_1()
                         .border_color(t.border_strong)
@@ -473,7 +479,7 @@ fn render_slider(node: &ElementNode, _window: &mut Window, ctx: &RenderContext<'
                         .cursor_pointer()
                         .px(px(7.0))
                         .py(px(2.0))
-                        .rounded(px(5.0))
+                        .rounded(px(t.radius_sm))
                         .bg(t.bg_subtle)
                         .border_1()
                         .border_color(t.border_strong)

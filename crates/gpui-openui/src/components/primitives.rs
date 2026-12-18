@@ -173,7 +173,7 @@ pub fn render_fallback_with_error(
         .gap(px(8.0))
         .px(px(10.0))
         .py(px(7.0))
-        .rounded(px(6.0))
+        .rounded(px(t.radius_sm))
         .bg(t.bg_subtle)
         .border_1()
         .border_color(if error.is_some() { t.danger } else { t.border })

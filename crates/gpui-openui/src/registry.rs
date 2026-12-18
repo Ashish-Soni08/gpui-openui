@@ -19,7 +19,6 @@ pub type FieldUpdateCallback =
 pub struct InteractionCallbacks {
     pub on_action: Arc<dyn Fn(String, Option<String>, ActionPlan) + Send + Sync>,
     pub on_state_change: Arc<dyn Fn(String, Value) + Send + Sync>,
-    pub on_form_field: Arc<dyn Fn(Option<String>, String, Value) + Send + Sync>,
     pub on_field_update: FieldUpdateCallback,
 }
 

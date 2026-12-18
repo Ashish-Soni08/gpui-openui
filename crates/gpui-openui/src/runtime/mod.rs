@@ -9,7 +9,10 @@ use crate::validation::LibrarySchema;
 use crate::value::ElementNode;
 
 pub use actions::{execute_action_plan, is_allowed_url};
-pub use eval::{EvalPolicy, MAX_EVAL_DEPTH, MAX_EVAL_NODES, MAX_EVAL_STEPS};
+pub use eval::{
+    EvalPolicy, MAX_ACTION_STEPS, MAX_EVAL_DEPTH, MAX_EVAL_NODES, MAX_EVAL_STEPS,
+    MAX_EVAL_STRING_BYTES,
+};
 pub use store::{StateStore, ToolFn, ToolProvider};
 
 /// Result of evaluating a parsed OpenUI Lang 1.0 program against the current state & registry.
